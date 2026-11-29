@@ -28,7 +28,9 @@ import time
 from typing import Any, Optional
 
 import config
+import dogrev
 import effects
+import input_format
 import functions
 import keyboards
 import users
@@ -2281,6 +2283,18 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
     elif step.inline_keyboard and step.inline_keyboard.get('inlineKeyboard'):
         options['reply_markup'] = step.inline_keyboard['inlineKeyboard']
 
+    # input-шаг: авто-клавиатура формата (выбор/контакт/гео/опрос/multi),
+    # если автор не задал свою reply-клавиатуру.
+    if step.type == 'input' and not reply_keyboard:
+        if step.input_format == 'multi' and step.input_options:
+            options['reply_markup'] = input_format.build_multi_keyboard(
+                step.input_options, set())
+        else:
+            _auto_kb = input_format.reply_markup(
+                step.input_format, step.input_options)
+            if _auto_kb:
+                options['reply_markup'] = _auto_kb
+
     # Адвент: клавиатура строится при отправке и перекрывает клавиатуру шага.
     if step.type == 'advent':
         options['reply_markup'] = build_advent_keyboard(ctx, step, user_id)
@@ -2376,10 +2390,19 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
 
         next_step = step.next if step.next is not None and step.next > 0 else 0
 
+        # Догрев (dogrev.py): для юзеров с меткой dogrev_sent перед отправкой
+        # следующего шага проверяются лимит касаний и тихие часы; обычные
+        # пользователи воронки проходят без проверок. Отложенное отправит
+        # сканер цикла (в т.ч. после рестарта бота).
         if next_step > 0:
+            if not dogrev.allow_auto_advance(ctx, user_id, step_number,
+                                             next_step):
+                return
             users.set_user_state(ctx, user_id, next_step)
             send_step_message(ctx, chat_id, next_step, user_id)
         elif step.next == 0:
+            if not dogrev.allow_auto_advance(ctx, user_id, step_number, 0):
+                return
             # Явный '0' при auto — конец воронки (как в старом формате).
             complete_funnel(ctx, user_id, chat_id)
 
@@ -2400,6 +2423,18 @@ def update_step_message(ctx: BotContext, chat_id, message_id: int,
         options['reply_markup'] = reply_keyboard['reply_markup']
     elif step.inline_keyboard and step.inline_keyboard.get('inlineKeyboard'):
         options['reply_markup'] = step.inline_keyboard['inlineKeyboard']
+
+    # input-шаг: авто-клавиатура формата (выбор/контакт/гео/опрос/multi),
+    # если автор не задал свою reply-клавиатуру.
+    if step.type == 'input' and not reply_keyboard:
+        if step.input_format == 'multi' and step.input_options:
+            options['reply_markup'] = input_format.build_multi_keyboard(
+                step.input_options, set())
+        else:
+            _auto_kb = input_format.reply_markup(
+                step.input_format, step.input_options)
+            if _auto_kb:
+                options['reply_markup'] = _auto_kb
 
     # Адвент: клавиатура строится заново (обновить ✅ на открытых дверях).
     if step.type == 'advent':

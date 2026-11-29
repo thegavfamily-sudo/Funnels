@@ -205,6 +205,7 @@ class Storage:
         self.steps_cache: dict[str, Step] = {}          # "funnel_step" → Step
         self.system_messages_cache: dict[str, str] = {}
         self.funnel_names: dict[str, str] = {}          # funnel_id → name
+        self.dogrev_raw: dict[str, Any] = {}            # funnel_id → data.dogrev
         self.functions_rows: list[dict] = []            # {id, funnel_id, data}
         self.cache_timestamp: float = 0.0
         # Status Inactive: воронки, чьи данные читаем из таблицы, без кэша
@@ -230,6 +231,7 @@ class Storage:
 
         active: dict[str, dict] = {}
         funnel_names: dict[str, str] = {}
+        dogrev_raw: dict[str, Any] = {}
         direct: set[str] = set()
         for row in funnels:
             data = row.get('data') or {}
@@ -238,6 +240,9 @@ class Storage:
                 continue
             name = str(data.get('funnel_name') or '').strip() or f'Funnel {funnel_id}'
             funnel_names[funnel_id] = name
+            # Правила догрева (JSON из funnels.data) — их читает сканер
+            # и хук авто-перехода (dogrev.py), без перезапуска потока бота.
+            dogrev_raw[funnel_id] = data.get('dogrev')
             if not is_funnel_served(row):
                 continue
             token = str(row.get('token') or '').strip()
@@ -306,6 +311,7 @@ class Storage:
             self.steps_cache = steps_cache
             self.system_messages_cache = system_messages
             self.funnel_names = funnel_names
+            self.dogrev_raw = dogrev_raw
             self.functions_rows = normalized_functions
             self._direct_funnels = direct
             self.cache_timestamp = time.time()
@@ -321,6 +327,11 @@ class Storage:
 
     def get_funnel_name(self, funnel_id: str) -> str:
         return self.funnel_names.get(funnel_id, f'Funnel {funnel_id}')
+
+    def get_dogrev_raw(self, funnel_id: str) -> Any:
+        """funnels.data.dogrev (правила догрева) или None, если не заданы."""
+        with self._lock:
+            return self.dogrev_raw.get(funnel_id)
 
     def get_step(self, funnel_id: str, step_number: int) -> Optional[Step]:
         return self.steps_cache.get(f'{funnel_id}_{step_number}')

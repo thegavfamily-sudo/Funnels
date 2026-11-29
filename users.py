@@ -227,6 +227,10 @@ def upsert_user(ctx: BotContext, user: dict, current_step: int,
         data['user_id'] = str(user_id)
         data['username'] = username
         data['first_name'] = first_name
+        # Язык интерфейса профиля — автозаполнение (если Telegram прислал).
+        language = user.get('language_code')
+        if language:
+            data['language'] = str(language)
         if flags.get('savestepprogress', True):
             data['completed_at'] = current_step
         data['last_updated'] = last_updated

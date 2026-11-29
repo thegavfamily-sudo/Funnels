@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 import config
 import functions
+import input_format
 import keyboards
 import steps
 import subscription
@@ -110,6 +111,215 @@ def show_file_id(ctx: BotContext, message: dict) -> None:
         ctx.tg.send_message(chat_id, display_value)
     except Exception:  # noqa: BLE001
         pass
+
+
+# ---------------------------------------------------------------------------
+# input-шаг: валидация формата + сохранение любого ответа (input_format.py)
+# ---------------------------------------------------------------------------
+
+# Выбранные варианты multi-ввода: (funnel, user, step) → set индексов.
+_multi_sel: dict[tuple, set[int]] = {}
+
+# Буфер медиа-альбомов: media_group_id → {items, timer, step…}.
+_album_buf: dict[str, dict] = {}
+
+
+def _flush_album(group_id: str) -> None:
+    """Таймер альбома: сохранить накопленные файлы и увести дальше."""
+    entry = _album_buf.pop(group_id, None)
+    if not entry:
+        return
+    try:
+        ctx = entry['ctx']
+        if users.get_user_state(ctx, entry['user_id']) != entry['step']:
+            return  # пользователь уже ушёл — не трогаем
+        step = StepManager.get_step_data(ctx, entry['step'])
+        if not step or step.type != 'input':
+            return
+        if len(entry['items']) == 1:
+            value = json.dumps(entry['items'][0], ensure_ascii=False,
+                               separators=(',', ':'))
+        else:
+            value = json.dumps({'type': entry['kind'], 'items': entry['items']},
+                               ensure_ascii=False, separators=(',', ':'))
+        _finish_input(ctx, entry['chat_id'], entry['user_id'],
+                      entry['step'], step, value)
+    except Exception as error:  # noqa: BLE001
+        logger.error('[flush_album] %s', error)
+
+
+def _buffer_album(ctx: BotContext, chat_id, user_id: Any, current_step: int,
+                  group_id: str, kind: str, item: dict) -> None:
+    """Альбом: собираем файлы ~2 с после последнего, затем сохраняем."""
+    key = f'{ctx.funnel_id}:{group_id}'
+    entry = _album_buf.get(key)
+    if entry is None:
+        entry = {'ctx': ctx, 'chat_id': chat_id, 'user_id': user_id,
+                 'step': current_step, 'kind': kind, 'items': [],
+                 'timer': None}
+        _album_buf[key] = entry
+    entry['items'].append(item)
+    if entry['timer']:
+        entry['timer'].cancel()
+    timer = threading.Timer(2.0, _flush_album, args=(key,))
+    timer.daemon = True
+    entry['timer'] = timer
+    timer.start()
+
+
+def _finish_input(ctx: BotContext, chat_id, user_id: Any, current_step: int,
+                  step, value: str) -> None:
+    """Сохранить ответ и увести пользователя дальше."""
+    key = str(step.type_value or '').strip()
+    if key:
+        users.save_user_input_response(ctx, user_id, key, value)
+    next_step = StepManager.get_next_step(ctx, current_step)
+    if next_step > 0:
+        users.set_user_state(ctx, user_id, next_step)
+        steps.send_step_message(ctx, chat_id, next_step, user_id)
+    else:
+        steps.complete_funnel(ctx, user_id, chat_id)
+
+
+def _reject_input(ctx: BotContext, chat_id, fmt: str, custom: str,
+                  received: str) -> bool:
+    ctx.tg.send_message(
+        chat_id,
+        f'<b>⚠️ {input_format.input_error_message(fmt, custom, received)}</b>')
+    return True
+
+
+def _handle_input(ctx: BotContext, chat_id, user_id: Any, current_step: int,
+                  step, message: dict, text: str) -> bool:
+    """input-шаг: медиа/опрос/контакт/гео/текст с валидацией. True — обработано."""
+    fmt = step.input_format
+    options = step.input_options
+    custom = step.input_error
+
+    # Медиа (photo в Telegram — список размеров, берём последний).
+    for media_key, kind in input_format.MEDIA_MESSAGE_KEYS.items():
+        media = message.get(media_key)
+        if isinstance(media, list):
+            media = media[-1] if media else None
+        if isinstance(media, dict) and media:
+            if fmt in input_format.MEDIA_FORMATS:
+                if fmt != kind:
+                    return _reject_input(ctx, chat_id, fmt, custom, kind)
+                item = json.loads(input_format.save_value_for_media(kind, media))
+                group_id = str(message.get('media_group_id') or '')
+                if group_id and fmt in ('photo', 'video'):
+                    # Альбом: накапливаем и сохраняем после паузы.
+                    _buffer_album(ctx, chat_id, user_id, current_step,
+                                  group_id, kind, item)
+                    return True
+                _finish_input(ctx, chat_id, user_id, current_step, step,
+                              json.dumps(item, ensure_ascii=False,
+                                         separators=(',', ':')))
+                return True
+            if fmt == 'text':
+                return False  # легаси: show_file_id, как раньше
+            return _reject_input(ctx, chat_id, fmt, custom, kind)
+
+    # Опрос пользователя.
+    poll = message.get('poll')
+    if isinstance(poll, dict) and poll:
+        if fmt == 'poll':
+            _finish_input(ctx, chat_id, user_id, current_step, step,
+                          input_format.save_value_for_poll(poll))
+            return True
+        if fmt == 'text':
+            return False
+        return _reject_input(ctx, chat_id, fmt, custom, 'poll')
+
+    # Контакт.
+    contact = message.get('contact')
+    if isinstance(contact, dict) and contact:
+        if fmt in ('contact', 'text'):
+            _finish_input(ctx, chat_id, user_id, current_step, step,
+                          json.dumps({
+                              'phone_number': contact.get('phone_number') or '',
+                              'first_name': contact.get('first_name') or '',
+                              'last_name': contact.get('last_name') or '',
+                              'user_id': contact.get('user_id') or '',
+                          }, ensure_ascii=False, separators=(',', ':')))
+            return True
+        return _reject_input(ctx, chat_id, fmt, custom, 'contact')
+
+    # Геолокация.
+    location = message.get('location')
+    if isinstance(location, dict) and location:
+        if fmt in ('location', 'text'):
+            _finish_input(ctx, chat_id, user_id, current_step, step,
+                          json.dumps({
+                              'latitude': location.get('latitude') or 0,
+                              'longitude': location.get('longitude') or 0,
+                          }, ensure_ascii=False, separators=(',', ':')))
+            return True
+        return _reject_input(ctx, chat_id, fmt, custom, 'location')
+
+    # Текст.
+    if text and text.strip():
+        error = input_format.validate_input_value(
+            fmt, text.strip(), options, custom)
+        if error:
+            ctx.tg.send_message(chat_id, f'<b>⚠️ {error}</b>')
+            return True
+        _finish_input(ctx, chat_id, user_id, current_step, step, text.strip())
+        return True
+
+    return False
+
+
+def _handle_multi_select(ctx: BotContext, chat_id, message_id, user_id: Any,
+                         current_step: int, data: str, query_id) -> None:
+    """msel_*: переключение вариантов и подтверждение (format == 'multi')."""
+    try:
+        step = StepManager.get_step_data(ctx, current_step)
+        if not step or step.type != 'input' \
+                or step.input_format != 'multi' or not step.input_options:
+            ctx.tg.answer_callback_query(query_id)
+            return
+        options = step.input_options
+        key = (str(ctx.funnel_id), str(user_id), current_step)
+        selected = _multi_sel.setdefault(key, set())
+
+        if data == 'msel_done':
+            if not selected:
+                ctx.tg.answer_callback_query(
+                    query_id,
+                    input_format.input_error_message('multi', step.input_error),
+                    True)
+                return
+            value = ', '.join(options[i] for i in sorted(selected)
+                              if 0 <= i < len(options))
+            _multi_sel.pop(key, None)
+            if message_id:
+                ctx.tg.edit_message_reply_markup(
+                    chat_id, message_id, {'inline_keyboard': []})
+            ctx.tg.answer_callback_query(query_id)
+            _finish_input(ctx, chat_id, user_id, current_step, step, value)
+            return
+
+        try:
+            index = int(data[len('msel_'):])
+        except ValueError:
+            index = -1
+        if 0 <= index < len(options):
+            if index in selected:
+                selected.discard(index)
+            else:
+                selected.add(index)
+            if message_id:
+                ctx.tg.edit_message_reply_markup(
+                    chat_id, message_id,
+                    input_format.build_multi_keyboard(options, selected))
+        ctx.tg.answer_callback_query(query_id)
+    except Exception as error:  # noqa: BLE001
+        logger.error('[handle_multi_select] %s', error)
+        try:
+            ctx.tg.answer_callback_query(query_id)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -239,9 +449,19 @@ def handle_command(ctx: BotContext, chat_id, user_id: Any, command: str) -> None
 
 def _handle_web_app_data(ctx: BotContext, chat_id, user_id: Any,
                          current_step: int, web_app_data: dict) -> None:
-    """Mini App вызвал sendData() — переход на шаг одноимённой web app-кнопки."""
+    """Mini App вызвал sendData() — данные формы (input/ webapp) или переход
+    на шаг одноимённой web app-кнопки."""
     try:
         button_text = str(web_app_data.get('button_text') or '').strip()
+
+        # Формат webapp: данные Mini App — ответ input-шага.
+        step = StepManager.get_step_data(ctx, current_step)
+        if step and step.type == 'input' and step.input_format == 'webapp':
+            payload = str(web_app_data.get('data') or '')
+            _finish_input(ctx, chat_id, user_id, current_step, step,
+                          payload if payload else '{}')
+            return
+
         keyboard_data = StepManager.get_inline_keyboard_for_step(
             ctx, current_step)
         if not keyboard_data or not keyboard_data.get('parsedData'):
@@ -328,18 +548,9 @@ def handle_message(ctx: BotContext, message: dict) -> None:
 
         step = StepManager.get_step_data(ctx, current_step)
 
-        if step:
-            if step.type == 'input' and text and text.strip() != '':
-                if step.type_value and str(step.type_value).strip() != '':
-                    users.save_user_input_response(
-                        ctx, user_id, str(step.type_value).strip(), text.strip())
-
-                next_step = StepManager.get_next_step(ctx, current_step)
-                if next_step > 0:
-                    users.set_user_state(ctx, user_id, next_step)
-                    steps.send_step_message(ctx, chat_id, next_step, user_id)
-                else:
-                    steps.complete_funnel(ctx, user_id, chat_id)
+        if step and step.type == 'input':
+            if _handle_input(ctx, chat_id, user_id, current_step, step,
+                             message, text):
                 return
 
         # Сопоставление текста с reply-кнопками текущего шага
@@ -486,6 +697,12 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
 
         current_step = users.get_user_state(ctx, user_id)
         callback_processed = False
+
+        # -- msel_*: множественный выбор input-шага --------------------------
+        if data.startswith('msel_'):
+            _handle_multi_select(ctx, chat_id, message_id, user_id,
+                                 current_step, data, query_id)
+            return
 
         # -- check_sub_*: проверка подписки на канал -------------------------
         if data.startswith(config.CALLBACK_PREFIXES['check_sub']):

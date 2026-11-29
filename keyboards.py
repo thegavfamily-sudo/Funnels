@@ -138,6 +138,8 @@ def build_regular_keyboard_from_parsed_data(parsed_data: Optional[dict],
                     button['request_contact'] = True
                 elif button_type == 'location':
                     button['request_location'] = True
+                elif button_type == 'poll':
+                    button['request_poll'] = {'type': 'regular'}
                 elif button_type == 'command':
                     button['callback_data'] = button_command or button_text
                 elif button_type == 'url':

@@ -20,6 +20,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 import config
+import input_format
 import keyboards
 
 logger = logging.getLogger(__name__)
@@ -612,6 +613,9 @@ class Step:
     funnel_id: str
     type: str = ''                     # нормализованный тип (text/poll/…)
     type_value: str = ''               # исходное имя типа (для input-сохранения)
+    input_format: str = ''              # формат ввода ('' → text; см. input_format.py)
+    input_options: list[str] = field(default_factory=list)  # варианты choice/multi
+    input_error: str = ''               # своё сообщение об ошибке валидации
     text: str = ''                     # контент; теги подставляются при отправке
     next: Optional[int] = None         # явный переход; None → у интерактива current+1
     auto: bool = False                 # scroll == 'auto' — автопереход
@@ -900,6 +904,11 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
         funnel_id=funnel_id,
         type=normalize_type_value(get_step_value(raw, 'type')),
         type_value=str(get_step_value(raw, 'type_value') or ''),
+        input_format=input_format.normalize_input_format(
+            get_step_value(raw, 'input_format')),
+        input_options=input_format.parse_input_options(
+            get_step_value(raw, 'input_options')),
+        input_error=str(get_step_value(raw, 'input_error') or '').strip(),
         text=str(get_step_value(raw, 'content') or ''),
         calc_formula=str(get_step_value(raw, 'calc_formula') or '').strip(),
         pin=should_pin(get_step_value(raw, 'pin'),

@@ -19,6 +19,7 @@ import time
 from typing import Optional
 
 import config
+import dogrev
 import handlers
 import steps
 from menu_button import apply_menu_settings
@@ -211,11 +212,19 @@ def main() -> None:
     logger.info('Синхронизация каждые %d сек; активных ботов: %d',
                 config.SYNC_INTERVAL_SECONDS, len(workers))
 
+    # Догрев: первый проход сразу после старта (доталкивание после
+    # рестарта бота), дальше — раз в DOGREV_SCAN_SECONDS фоном,
+    # не блокируя цикл синхронизации.
+    dogrev.start_scan(workers)
+    next_dogrev_scan = time.monotonic() + config.DOGREV_SCAN_SECONDS
     try:
         while True:
             time.sleep(config.SYNC_INTERVAL_SECONDS)
             storage.refresh()
             sync_bots(storage, workers)
+            if time.monotonic() >= next_dogrev_scan:
+                dogrev.start_scan(workers)
+                next_dogrev_scan = time.monotonic() + config.DOGREV_SCAN_SECONDS
     except KeyboardInterrupt:
         logger.info('Останавливаю боты...')
     finally:

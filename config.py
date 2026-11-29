@@ -56,6 +56,9 @@ SHORT_CACHE_TTL_SECONDS = 5 * 60
 # Timeout long polling для getUpdates (секунды).
 POLL_TIMEOUT_SECONDS = 30
 
+# Как часто сканер догрева (dogrev.py) проверяет зависших юзеров (секунды).
+DOGREV_SCAN_SECONDS = 60
+
 # ===========================================================================
 # Константы бота — порт CONFIG из apps_script/БОТ_готовый.gs
 # ===========================================================================
@@ -71,7 +74,7 @@ VALID_CHAT_ACTIONS = {
     'find_location', 'record_video', 'record_video_note', 'record_voice',
 }
 
-KEYBOARD_TYPES = {'text', 'contact', 'location', 'command', 'url'}
+KEYBOARD_TYPES = {'text', 'contact', 'location', 'command', 'url', 'poll'}
 KEYBOARD_ACTIONS = {'keep', 'hide', 'remove', 'delete'}
 
 DICE_TYPES = {'🎲', '🎯', '🏀', '⚽', '🎳', '🎰'}
