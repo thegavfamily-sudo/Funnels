@@ -2391,7 +2391,7 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
         next_step = step.next if step.next is not None and step.next > 0 else 0
 
         # Догрев (dogrev.py): для юзеров с меткой dogrev_sent перед отправкой
-        # следующего шага проверяются лимит касаний и тихие часы; обычные
+        # следующего шага проверяется лимит касаний; обычные
         # пользователи воронки проходят без проверок. Отложенное отправит
         # сканер цикла (в т.ч. после рестарта бота).
         if next_step > 0:

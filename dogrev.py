@@ -9,15 +9,13 @@
 #                  fromStep=0 — «любой шаг до начала цепочки»;
 #   stuckStep/startStep — одиночная связка (старый формат; если chains нет);
 #   stuckMinutes — порог «завис дольше N минут» по data.last_updated (общий);
-#   quietStart/quietEnd — тихие часы HH:MM: в запрещённом окне отправка
-#                  ждёт следующего цикла сканера;
 #   maxTouches   — максимум K сообщений на юзера (0 — без лимита).
 #
 # Тексты цепочки — обычные шаги воронки с scroll=auto и delay. Отправка —
 # steps.send_step_message (теги, клавиатуры, медиа — без дублирования),
 # задержка и авто-переход — его же логика; хук allow_auto_advance в
-# send_step_message перед каждым догревым сообщением проверяет лимит и
-# тихие часы. Доталкивание после рестарта делает сам сканер: в памяти
+# send_step_message перед каждым догревым сообщением проверяет лимит
+# касаний. Доталкивание после рестарта делает сам сканер: в памяти
 # таймер send_step_message рестарт не переживает.
 #
 # Состояние юзера — только в funnel_users.data (новых таблиц и миграций нет):
@@ -88,15 +86,12 @@ class DogrevConfig:
 
     def __init__(self, enabled: bool = False, stuck_step: int = 0,
                  start_step: int = 1, stuck_minutes: int = 60,
-                 quiet_start: str = '23:00', quiet_end: str = '09:00',
                  max_touches: int = 3,
                  chains: Optional[list] = None):
         self.enabled = enabled
         self.stuck_step = stuck_step
         self.start_step = start_step
         self.stuck_minutes = stuck_minutes
-        self.quiet_start = quiet_start
-        self.quiet_end = quiet_end
         self.max_touches = max_touches
         # Условия (from, to, [(start, after_minutes), …]).
         self.chains: list = list(chains) if chains else [
@@ -173,10 +168,6 @@ def parse_config(raw: Any) -> DogrevConfig:
         except (TypeError, ValueError):
             return default
 
-    def _str(key: str, default: str) -> str:
-        value = m.get(key, default)
-        return str(value).strip() if value is not None else default
-
     stuck = max(_int('stuckStep', 0), 0)
     start = _int('startStep', 1)
 
@@ -195,50 +186,9 @@ def parse_config(raw: Any) -> DogrevConfig:
         stuck_step=stuck,
         start_step=start,
         stuck_minutes=max(_int('stuckMinutes', 60), 0),
-        quiet_start=_str('quietStart', '23:00'),
-        quiet_end=_str('quietEnd', '09:00'),
         max_touches=_int('maxTouches', 3),
         chains=chains,
     )
-
-
-# ---------------------------------------------------------------------------
-# Тихие часы
-# ---------------------------------------------------------------------------
-
-def _parse_hhmm(value: Any) -> Optional[tuple[int, int]]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    parts = text.split(':')
-    if len(parts) != 2:
-        return None
-    try:
-        hour, minute = int(parts[0]), int(parts[1])
-    except ValueError:
-        return None
-    if not (0 <= hour < 24 and 0 <= minute < 60):
-        return None
-    return hour, minute
-
-
-def is_quiet(cfg: DogrevConfig, now: Optional[datetime] = None) -> bool:
-    """True — сейчас в окне quietStart–quietEnd (окно может переходить
-    через полночь, например 23:00–09:00). Пустое/некорректное значение
-    или равные границы — тихих часов нет."""
-    start = _parse_hhmm(cfg.quiet_start)
-    end = _parse_hhmm(cfg.quiet_end)
-    if start is None or end is None or start == end:
-        return False
-    now = now or datetime.now()
-    minute = now.hour * 60 + now.minute
-    start_min = start[0] * 60 + start[1]
-    end_min = end[0] * 60 + end[1]
-    if start_min < end_min:
-        return start_min <= minute < end_min
-    return minute >= start_min or minute < end_min
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +281,7 @@ def chain_steps(storage: Storage, funnel_id: str, start_step: int) -> list[int]:
 
 
 # ---------------------------------------------------------------------------
-# Отметка отправки (идемпотентность + лимит + тихие часы)
+# Отметка отправки (идемпотентность + лимит касаний)
 # ---------------------------------------------------------------------------
 
 def _mark_touch(ctx: BotContext, cfg: DogrevConfig, user_id: Any, data: dict,
@@ -339,11 +289,9 @@ def _mark_touch(ctx: BotContext, cfg: DogrevConfig, user_id: Any, data: dict,
                 started: bool = False) -> bool:
     """Пометить отправку ДО неё: метки в data, счётчик касаний, время.
 
-    False — отправлять нельзя (лимит касаний или тихие часы): сообщение
-    не уходит, повтор цикла сканера вернётся к этому же шагу."""
+    False — отправлять нельзя (лимит касаний): сообщение не уходит,
+    повтор цикла сканера вернётся к этому же шагу."""
     if cfg.max_touches > 0 and _touches(data) >= cfg.max_touches:
-        return False
-    if is_quiet(cfg):
         return False
 
     merged = dict(data)
@@ -374,9 +322,9 @@ def allow_auto_advance(ctx: BotContext, user_id: Any, step_number: int,
     step_number — шаг, с которого идёт переход (только его цепочка
     догрева и гейтится; обычные авто-переходы воронки не меняются).
 
-    Юзеры без метки dogrev_sent проходят всегда. Для догревого: перед
-    каждым следующим сообщением проверяем лимит касаний и тихие часы;
-    метка и счётчик пишутся до отправки, поэтому рестарт/повтор цикла
+    юзера без метки dogrev_sent проходят всегда. Для догревого: перед
+    каждым следующим сообщением проверяем лимит касаний; метка и
+    счётчик пишутся до отправки, поэтому рестарт/повтор цикла
     одно сообщение дважды не шлёт (недошедшее доталкивает сканер)."""
     try:
         row = ctx.storage.get_user(ctx.funnel_id, user_id)
@@ -403,7 +351,7 @@ def allow_auto_advance(ctx: BotContext, user_id: Any, step_number: int,
                          new_step=new_step)
         if not ok:
             logger.info('[dogrev] Воронка %s: авто-переход юзера %s отложен '
-                        '(лимит/тихие часы)', ctx.funnel_id, user_id)
+                        '(лимит касаний)', ctx.funnel_id, user_id)
         return ok
     except Exception as error:  # noqa: BLE001
         # Сбой отметки не должен ронять отправку обычной воронки.
@@ -543,7 +491,7 @@ def _catch_up(ctx: BotContext, cfg: DogrevConfig, user_id: Any,
     if not _mark_touch(ctx, cfg, user_id, data, flag_step=next_step,
                        new_step=next_step):
         logger.info('[dogrev] Воронка %s: юзер %s — шаг %s отложен '
-                    '(лимит/тихие часы)', ctx.funnel_id, user_id, next_step)
+                    '(лимит касаний)', ctx.funnel_id, user_id, next_step)
         return False
     logger.info('[dogrev] Воронка %s: доталкиваю юзера %s — шаг %s (просрочен)',
                 ctx.funnel_id, user_id, next_step)

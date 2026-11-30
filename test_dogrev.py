@@ -1,5 +1,5 @@
 # ============================================================================
-# test_dogrev.py — догрев: конфиг funnels.data.dogrev, тихие часы, цепочка
+# test_dogrev.py — догрев: конфиг funnels.data.dogrev, цепочка
 # шагов, сканер (старт / идемпотентность / доталкивание после рестарта /
 # стоп по возврату / лимит касаний) и хук авто-перехода.
 #
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dogrev  # noqa: E402
 from dogrev import (  # noqa: E402
     KEY_LAST_SENT, KEY_STARTED, KEY_TOUCHES,
-    allow_auto_advance, chain_steps, is_quiet, parse_config, scan_funnel,
+    allow_auto_advance, chain_steps, parse_config, scan_funnel,
     step_flag,
 )
 from step_model import build_step  # noqa: E402
@@ -130,8 +130,6 @@ DOGREV_ON = {
     'enabled': True,
     'startStep': 5,
     'stuckMinutes': 30,
-    'quietStart': '',   # тихие часы выключены (детерминизм тестов)
-    'quietEnd': '',
     'maxTouches': 3,
 }
 
@@ -212,37 +210,6 @@ class TestParseConfig(unittest.TestCase):
         self.assertTrue(parse_config({'enabled': 'true'}).enabled)
 
 
-class TestQuietHours(unittest.TestCase):
-    @staticmethod
-    def at(h, m):
-        return datetime(2025, 6, 10, h, m)
-
-    def test_wrap_window_23_09(self):
-        cfg = parse_config({'quietStart': '23:00', 'quietEnd': '09:00'})
-        self.assertTrue(is_quiet(cfg, self.at(23, 30)))
-        self.assertTrue(is_quiet(cfg, self.at(23, 0)))
-        self.assertTrue(is_quiet(cfg, self.at(0, 0)))
-        self.assertTrue(is_quiet(cfg, self.at(8, 59)))
-        self.assertFalse(is_quiet(cfg, self.at(9, 0)))
-        self.assertFalse(is_quiet(cfg, self.at(12, 0)))
-        self.assertFalse(is_quiet(cfg, self.at(22, 59)))
-
-    def test_day_window(self):
-        cfg = parse_config({'quietStart': '13:00', 'quietEnd': '14:00'})
-        self.assertTrue(is_quiet(cfg, self.at(13, 0)))
-        self.assertTrue(is_quiet(cfg, self.at(13, 59)))
-        self.assertFalse(is_quiet(cfg, self.at(14, 0)))
-        self.assertFalse(is_quiet(cfg, self.at(12, 59)))
-
-    def test_empty_and_equal_disable(self):
-        self.assertFalse(is_quiet(parse_config({'quietStart': '',
-                                                'quietEnd': ''})))
-        self.assertFalse(is_quiet(parse_config({'quietStart': '23:00',
-                                                'quietEnd': '23:00'})))
-        self.assertFalse(is_quiet(parse_config({'quietStart': 'бла',
-                                                'quietEnd': '23:00'})))
-
-
 # ---------------------------------------------------------------------------
 # Цепочка шагов
 # ---------------------------------------------------------------------------
@@ -302,12 +269,6 @@ class TestAllowAutoAdvance(unittest.TestCase):
         self.assertFalse(allow_auto_advance(ctx, 111, 5, 6))
         self.assertNotIn(step_flag(6), ctx.storage.users['111']['data'])
 
-    def test_quiet_blocks(self):
-        ctx = self._ctx({KEY_STARTED: 1, KEY_TOUCHES: 1})
-        with mock.patch('dogrev.is_quiet', return_value=True):
-            self.assertFalse(allow_auto_advance(ctx, 111, 5, 6))
-        self.assertNotIn(step_flag(6), ctx.storage.users['111']['data'])
-
     def test_enabled_flag_ignored_when_chain_exists(self):
         # Новая логика: «шаги в добивании есть → оно есть»: поле enabled
         # в боте не проверяется, активность дают сами шаги цепочки.
@@ -361,16 +322,6 @@ class TestScannerStart(unittest.TestCase):
         storage = default_storage()
         add_user(storage, 111, 6, {'last_updated': iso_ago(3600)})
         with mock.patch('dogrev._run_in_thread', SyncRun()), \
-                mock.patch('dogrev._send_step') as send:
-            scan_funnel(FakeCtx(storage))
-        send.assert_not_called()
-        self.assertNotIn(KEY_STARTED, storage.users['111']['data'])
-
-    def test_quiet_blocks_start(self):
-        storage = default_storage()
-        add_user(storage, 111, 2, {'last_updated': iso_ago(3600)})
-        with mock.patch('dogrev.is_quiet', return_value=True), \
-                mock.patch('dogrev._run_in_thread', SyncRun()), \
                 mock.patch('dogrev._send_step') as send:
             scan_funnel(FakeCtx(storage))
         send.assert_not_called()
@@ -449,8 +400,6 @@ class TestScannerStuckStep(unittest.TestCase):
 MULTI_CFG = {
     'enabled': True,
     'stuckMinutes': 30,
-    'quietStart': '',
-    'quietEnd': '',
     'maxTouches': 3,
     'chains': [
         {'stuckStep': 2, 'startStep': 5},
@@ -692,19 +641,6 @@ class TestScannerCatchUp(unittest.TestCase):
             scan_funnel(FakeCtx(storage))
         send.assert_not_called()
 
-    def test_quiet_waits_next_cycle(self):
-        storage = default_storage()
-        add_user(storage, 111, 6, {
-            KEY_STARTED: 1, KEY_TOUCHES: 2,
-            KEY_LAST_SENT: iso_ago(4000), 'last_updated': iso_ago(4000),
-        })
-        with mock.patch('dogrev.is_quiet', return_value=True), \
-                mock.patch('dogrev._run_in_thread', SyncRun()), \
-                mock.patch('dogrev._send_step') as send:
-            scan_funnel(FakeCtx(storage))
-        send.assert_not_called()
-        self.assertEqual(storage.users['111']['current_step'], 6)
-
     def test_two_day_delay(self):
         """Большая задержка (delay = 2 дня в секундах): раньше срока не
         досылает, после срока — досылает (в т.ч. после рестарта бота)."""
@@ -762,8 +698,9 @@ class TestChainThroughSendStepMessage(unittest.TestCase):
         self.assertEqual(data[KEY_TOUCHES], 3)
         self.assertEqual(data[step_flag(7)], 1)
 
-    def test_quiet_mid_chain_defers_rest_to_scanner(self):
-        """Тихие часы внутри цепочки: остаток ждёт цикл сканера."""
+    def test_mark_touch_block_defers_rest_to_scanner(self):
+        """_mark_touch отказал внутри цепочки (лимит касаний): остаток
+        ждёт следующий цикл сканера."""
         storage = default_storage(steps={
             5: make_step(5, auto=True, next_step=6),
             6: make_step(6, auto=True, next_step=7),
@@ -772,15 +709,15 @@ class TestChainThroughSendStepMessage(unittest.TestCase):
         add_user(storage, 111, 2, {'last_updated': iso_ago(3600)})
         ctx = FakeCtx(storage)
 
-        # После первого сообщения «наступили» тихие часы.
+        # После первого сообщения _mark_touch начинает отказывать (лимит).
         original = dogrev._mark_touch
-        state = {'quiet': False}
+        state = {'blocked': False}
 
         def mark(*args, **kwargs):
-            if state['quiet']:
+            if state['blocked']:
                 return False
             result = original(*args, **kwargs)
-            state['quiet'] = True
+            state['blocked'] = True
             return result
 
         with mock.patch('dogrev._run_in_thread', SyncRun()), \
@@ -789,8 +726,8 @@ class TestChainThroughSendStepMessage(unittest.TestCase):
 
             texts = [text for _chat, text in ctx.tg.messages]
             self.assertEqual(texts, ['Сообщение 5'])
-            # Следующий цикл (без quiet) доталкивает шаг 6, но не дальше.
-            state['quiet'] = False
+            # Следующий цикл (лимит снят) доталкивает шаг 6, но не дальше.
+            state['blocked'] = False
             scan_funnel(ctx)
             texts = [text for _chat, text in ctx.tg.messages]
             self.assertEqual(texts, ['Сообщение 5', 'Сообщение 6'])
