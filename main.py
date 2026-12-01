@@ -19,6 +19,7 @@ import time
 from typing import Optional
 
 import config
+import broadcast
 import dogrev
 import handlers
 import steps
@@ -211,6 +212,10 @@ def main() -> None:
     sync_bots(storage, workers)
     logger.info('Синхронизация каждые %d сек; активных ботов: %d',
                 config.SYNC_INTERVAL_SECONDS, len(workers))
+
+    # Рассылки: один фоновый поток на весь процесс.
+    threading.Thread(target=broadcast.run_worker, args=(storage,),
+                     daemon=True, name='broadcast').start()
 
     # Догрев: первый проход сразу после старта (доталкивание после
     # рестарта бота), дальше — раз в DOGREV_SCAN_SECONDS фоном,
