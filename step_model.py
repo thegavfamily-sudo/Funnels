@@ -622,6 +622,24 @@ class Step:
     delay: float = 0.0                 # пауза перед автопереходом, сек
     pin: bool = False                  # закрепить сообщение
     calc_formula: str = ''             # формула calc после реакции пользователя
+    # Секция «Отправить» (send_block.py): срабатывает, когда пользователь
+    # прошёл шаг (ответил/нажал кнопку/авто-переход).
+    send_tg: bool = False              # отправить сообщение в Telegram
+    send_tg_mode: str = 'current'      # current — этому чату; users — выбранным
+                                       # из CRM; none — только уведомления
+    send_tg_users: list[str] = field(default_factory=list)  # id из CRM (CSV)
+    send_tg_text: str = ''             # шаблон сообщения ({теги})
+    send_notify: list[str] = field(default_factory=list)
+    #   Кому ещё уходит копия шаблона (CSV send_notify из редактора):
+    #   'admin:<account_id>' | 'staff:<staff_id>' | числовой chat_id |
+    #   '@username'. id резолвятся в send_block._resolve_notify_target.
+    send_crm: bool = False             # создать/обновить сделку crm_deals
+    send_crm_stage: str = ''           # этап канбана (stage_id)
+    send_crm_solution: str = ''        # решение (CRM) для сделки; '' — первое
+    send_crm_title: str = ''           # заголовок сделки ({теги})
+    send_api: bool = False             # POST на внешний URL
+    send_api_url: str = ''
+    send_api_body: str = ''            # JSON-тело ({теги} в строках)
     poll: Optional[PollConfig] = None
     quiz: Optional[QuizConfig] = None
     dice: DiceConfig = field(default_factory=DiceConfig)
@@ -684,6 +702,16 @@ def _int_list_or_none(value: Any) -> Optional[list[int]]:
         return None
     out = _int_list(value)
     return out or None
+
+
+def _id_list(value: Any) -> list[str]:
+    """Список id получателей: JSON-массив или строка через запятую (CSV)."""
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    text = str(value or '').strip()
+    if not text:
+        return []
+    return [part.strip() for part in text.split(',') if part.strip()]
 
 
 def _timing_period(value: Any) -> Optional[int]:
@@ -929,6 +957,22 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
 
     step.auto = str(get_step_value(raw, 'scroll') or '').strip().lower() == 'auto'
     step.delay = parse_delay(get_step_value(raw, 'delay'))
+
+    # Секция «Отправить» — плоские ключи send_* из редактора шага.
+    step.send_tg = _as_bool(get_step_value(raw, 'send_tg'))
+    step.send_tg_mode = str(
+        get_step_value(raw, 'send_tg_mode') or '').strip() or 'current'
+    step.send_tg_users = _id_list(get_step_value(raw, 'send_tg_users'))
+    step.send_tg_text = str(get_step_value(raw, 'send_tg_text') or '')
+    step.send_notify = _id_list(get_step_value(raw, 'send_notify'))
+    step.send_crm = _as_bool(get_step_value(raw, 'send_crm'))
+    step.send_crm_stage = str(get_step_value(raw, 'send_crm_stage') or '').strip()
+    step.send_crm_solution = str(
+        get_step_value(raw, 'send_crm_solution') or '').strip()
+    step.send_crm_title = str(get_step_value(raw, 'send_crm_title') or '')
+    step.send_api = _as_bool(get_step_value(raw, 'send_api'))
+    step.send_api_url = str(get_step_value(raw, 'send_api_url') or '').strip()
+    step.send_api_body = str(get_step_value(raw, 'send_api_body') or '')
 
     step.poll = _build_poll(raw)
     step.quiz = _build_quiz(raw)

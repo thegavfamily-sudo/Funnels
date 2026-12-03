@@ -206,6 +206,7 @@ class Storage:
         self.system_messages_cache: dict[str, str] = {}
         self.funnel_names: dict[str, str] = {}          # funnel_id → name
         self.dogrev_raw: dict[str, Any] = {}            # funnel_id → data.dogrev
+        self.chat_raw: dict[str, Any] = {}              # funnel_id → data.chat
         self.functions_rows: list[dict] = []            # {id, funnel_id, data}
         self.cache_timestamp: float = 0.0
         # Status Inactive: воронки, чьи данные читаем из таблицы, без кэша
@@ -232,6 +233,7 @@ class Storage:
         active: dict[str, dict] = {}
         funnel_names: dict[str, str] = {}
         dogrev_raw: dict[str, Any] = {}
+        chat_raw: dict[str, Any] = {}
         direct: set[str] = set()
         for row in funnels:
             data = row.get('data') or {}
@@ -243,6 +245,9 @@ class Storage:
             # Правила догрева (JSON из funnels.data) — их читает сканер
             # и хук авто-перехода (dogrev.py), без перезапуска потока бота.
             dogrev_raw[funnel_id] = data.get('dogrev')
+            # Настройки автоответов чата (funnels.data.chat) — их читает
+            # chat.py при входящих сообщениях.
+            chat_raw[funnel_id] = data.get('chat')
             if not is_funnel_served(row):
                 continue
             token = str(row.get('token') or '').strip()
@@ -312,6 +317,7 @@ class Storage:
             self.system_messages_cache = system_messages
             self.funnel_names = funnel_names
             self.dogrev_raw = dogrev_raw
+            self.chat_raw = chat_raw
             self.functions_rows = normalized_functions
             self._direct_funnels = direct
             self.cache_timestamp = time.time()
@@ -332,6 +338,12 @@ class Storage:
         """funnels.data.dogrev (правила догрева) или None, если не заданы."""
         with self._lock:
             return self.dogrev_raw.get(funnel_id)
+
+    def get_chat_cfg(self, funnel_id: str) -> dict:
+        """funnels.data.chat — настройки автоответов чата ({} если нет)."""
+        with self._lock:
+            value = self.chat_raw.get(funnel_id)
+        return value if isinstance(value, dict) else {}
 
     def get_step(self, funnel_id: str, step_number: int) -> Optional[Step]:
         return self.steps_cache.get(f'{funnel_id}_{step_number}')

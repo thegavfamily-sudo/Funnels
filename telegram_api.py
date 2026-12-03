@@ -169,9 +169,14 @@ class TelegramAPI:
         return result.get('result') if result.get('ok') else None
 
     def get_updates(self, offset: Optional[int] = None, timeout: int = 30,
-                    limit: int = 100) -> Optional[list]:
+                    limit: int = 100,
+                    allowed_updates: Optional[list] = None) -> Optional[list]:
         payload: dict[str, Any] = {'timeout': timeout, 'limit': limit}
         if offset is not None:
             payload['offset'] = offset
+        # Явный список: без allowed_updates Telegram не отдаёт chat_member
+        # (нужен для отметок отписки от канала — membership.py).
+        if allowed_updates is not None:
+            payload['allowed_updates'] = allowed_updates
         result = self.send_request('getUpdates', payload)
         return result.get('result') if result.get('ok') else None

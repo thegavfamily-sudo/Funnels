@@ -1,13 +1,15 @@
 # ============================================================================
 # broadcast.py — рассылка по подписчикам (funnel_users)
 #
-# Фоновый воркер (один поток в main.py): видит в таблице broadcasts запись
-# со статусом queued → забирает её (claim в running) → отправляет сообщение
-# всем подписчикам аудитории с паузой ~1/сек → пишет счётчики и статус done.
+# Фоновый воркер (один поток в main.py): scheduled-рассылки с подошедшим
+# сроком переводит в queued, видит в таблице broadcasts запись со статусом
+# queued → забирает её (claim в running) → отправляет сообщение аудитории
+# с паузой ~1/сек → пишет счётчики и статус done.
 #
-# Аудитория: funnel_users (blocked = false). Рассылка по конкретной воронке
-# шлётся токеном её бота; «все боты» — каждый пользователь получает сообщение
-# от бота своей воронки.
+# Аудитория: funnel_users (blocked = false); если у записи есть
+# target_user_ids — только эти подписчики (выбор из CRM). Рассылка по
+# конкретной воронке шлётся токеном её бота; «все боты» — каждый
+# пользователь получает сообщение от бота своей воронки.
 #
 # Ошибки Telegram: 429 → ждём retry_after и повторяем; 403 (bot blocked) →
 # помечаем юзера funnel_users.blocked, больше его не трогаем.
@@ -17,9 +19,11 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime
 from typing import Any, Optional
 
-from storage import Storage, iso_now
+import users
+from storage import BotContext, Storage, iso_now
 from telegram_api import TelegramAPI
 
 logger = logging.getLogger(__name__)
@@ -50,8 +54,37 @@ def run_worker(storage: Storage) -> None:
         time.sleep(POLL_SECONDS)
 
 
+def _promote_due(client: Any) -> None:
+    """scheduled → queued для рассылок, у которых подошло время.
+
+    Записи со статусом scheduled воркер не трогает: как только
+    scheduled_at прошёл — переводим в queued, дальше стандартный claim.
+    """
+    for row in client.select('broadcasts', columns='id,scheduled_at',
+                             filters={'status': 'eq.scheduled'}):
+        due_at = _parse_ts(row.get('scheduled_at'))
+        if due_at is not None and due_at > datetime.now(due_at.tzinfo):
+            continue  # время ещё не пришло
+        client.patch(
+            'broadcasts',
+            {'status': 'queued', 'updated_at': iso_now()},
+            filters={'id': f"eq.{row['id']}", 'status': 'eq.scheduled'})
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """ISO-строка из PostgREST (с таймзоной) → datetime; None при ошибке."""
+    text = str(value or '').strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def _tick(storage: Storage) -> None:
     client = storage.client
+    _promote_due(client)
     row = client.select_one(
         'broadcasts', filters={'status': 'eq.queued'},
         order='created_at.asc')
@@ -67,7 +100,7 @@ def _tick(storage: Storage) -> None:
         return
     logger.info('[broadcast] %s: старт', row.get('id'))
     try:
-        _process(client, row)
+        _process(client, row, storage)
     except Exception as error:  # noqa: BLE001
         logger.error('[broadcast] %s: сбой — %s', row.get('id'), error)
         client.patch(
@@ -80,7 +113,8 @@ def _tick(storage: Storage) -> None:
 # Отправка
 # ---------------------------------------------------------------------------
 
-def _process(client: Any, row: dict) -> None:
+def _process(client: Any, row: dict,
+             storage: Optional[Storage] = None) -> None:
     bid = str(row.get('id') or '')
     funnel_id = str(row.get('funnel_id') or '').strip()
     message = row.get('message') or {}
@@ -90,13 +124,25 @@ def _process(client: Any, row: dict) -> None:
               for f in funnels}
 
     filters: dict[str, Any] = {'blocked': 'eq.false'}
-    if funnel_id:
+    # Явный список получателей (выбор из CRM) — источник истины:
+    # фильтруем только по id, воронку не накладываем (иначе смена
+    # «Кому» в форме при сохранённом выборе дала бы пустую аудиторию).
+    target_ids = {str(x) for x in (row.get('target_user_ids') or [])
+                  if str(x).strip()}
+    if not target_ids and funnel_id:
         filters['funnel_id'] = f'eq.{funnel_id}'
     users = client.select('funnel_users', columns='funnel_id,user_id',
                           filters=filters)
+    if target_ids:
+        users = [u for u in users
+                 if str(u.get('user_id') or '') in target_ids]
     # Только те, у кого есть токен бота (иначе отправить нечем).
     audience = [u for u in users if tokens.get(str(u.get('funnel_id') or ''))]
     total = len(audience)
+
+    # Секция «Отправить» шага: {теги} резолвятся у каждого получателя.
+    resolver = _tag_resolver(storage, tokens) \
+        if message.get('resolve_tags') and storage else None
 
     sent = failed = 0
     client.patch('broadcasts',
@@ -112,7 +158,8 @@ def _process(client: Any, row: dict) -> None:
             tg = TelegramAPI(tokens[fid])
             tg_cache[fid] = tg
 
-        result = _send_one(tg, uid, message)
+        msg = resolver(message, fid, uid) if resolver else message
+        result = _send_one(tg, uid, msg)
         if result == 'ok':
             sent += 1
         else:
@@ -138,6 +185,40 @@ def _process(client: Any, row: dict) -> None:
                  filters={'id': f'eq.{bid}'})
     logger.info('[broadcast] %s: готово — отправлено %d, ошибок %d, '
                 'всего %d', bid, sent, failed, total)
+
+
+def _tag_resolver(storage: Storage, tokens: dict):
+    """Резолв {тегов} шаблона для конкретного получателя.
+
+    Флаг message.resolve_tags ставит send_block (секция «Отправить» шага):
+    один шаблон на всех, значения подставляются по данным каждого юзера.
+    """
+    contexts: dict[str, BotContext] = {}
+
+    def resolve(message: dict, funnel_id: str, user_id: Any) -> dict:
+        ctx = contexts.get(funnel_id)
+        if ctx is None:
+            ctx = BotContext(
+                bot_id=funnel_id,
+                token=tokens.get(funnel_id, ''),
+                funnel_id=funnel_id,
+                funnel_name='',
+                config={},
+                storage=storage,
+            )
+            contexts[funnel_id] = ctx
+        out = dict(message)
+        out['text'] = users.replace_tags_in_text(
+            ctx, message.get('text') or '', user_id)
+        poll = message.get('poll')
+        if isinstance(poll, dict) and poll.get('question'):
+            new_poll = dict(poll)
+            new_poll['question'] = users.replace_tags_in_text(
+                ctx, poll.get('question'), user_id)
+            out['poll'] = new_poll
+        return out
+
+    return resolve
 
 
 def _send_one(tg: TelegramAPI, chat_id: str, message: dict) -> str:

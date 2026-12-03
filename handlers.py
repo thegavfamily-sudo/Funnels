@@ -18,9 +18,11 @@ import threading
 from typing import Any, Optional
 
 import config
+import chat
 import functions
 import input_format
 import keyboards
+import send_block
 import steps
 import subscription
 import users
@@ -173,6 +175,8 @@ def _finish_input(ctx: BotContext, chat_id, user_id: Any, current_step: int,
     key = str(step.type_value or '').strip()
     if key:
         users.save_user_input_response(ctx, user_id, key, value)
+    # Секция «Отправить»: форма заполнена — теги уже сохранены.
+    send_block.run_step_send(ctx, chat_id, user_id, step)
     next_step = StepManager.get_next_step(ctx, current_step)
     if next_step > 0:
         users.set_user_state(ctx, user_id, next_step)
@@ -346,6 +350,7 @@ def handle_contact(ctx: BotContext, chat_id, user_id: Any, contact: dict) -> Non
         users.save_user_input_response(ctx, user_id, str(type_value).strip(),
                                        contact_data)
 
+    send_block.run_step_send(ctx, chat_id, user_id, step)
     next_step = StepManager.get_next_step(ctx, current_step)
     if next_step > 0:
         users.set_user_state(ctx, user_id, next_step)
@@ -373,6 +378,7 @@ def handle_location(ctx: BotContext, chat_id, user_id: Any,
         users.save_user_input_response(ctx, user_id, str(type_value).strip(),
                                        location_data)
 
+    send_block.run_step_send(ctx, chat_id, user_id, step)
     next_step = StepManager.get_next_step(ctx, current_step)
     if next_step > 0:
         users.set_user_state(ctx, user_id, next_step)
@@ -431,6 +437,9 @@ def handle_command(ctx: BotContext, chat_id, user_id: Any, command: str) -> None
         current_step = users.get_user_state(ctx, user_id)
         next_step = StepManager.get_next_step(ctx, current_step)
         if next_step > 0:
+            send_block.run_step_send(
+                ctx, chat_id, user_id,
+                StepManager.get_step_data(ctx, current_step))
             users.set_user_state(ctx, user_id, next_step)
             steps.send_step_message(ctx, chat_id, next_step, user_id)
         else:
@@ -475,6 +484,9 @@ def _handle_web_app_data(ctx: BotContext, chat_id, user_id: Any,
                 target = _int_or_0(button.get('step'))
                 if target > 0 and target != current_step:
                     delay = _int_or_0(button.get('delay'))
+                    send_block.run_step_send(
+                        ctx, chat_id, user_id,
+                        StepManager.get_step_data(ctx, current_step))
                     if delay > 0:
                         timer = threading.Timer(
                             delay, _delayed_goto,
@@ -509,6 +521,10 @@ def handle_message(ctx: BotContext, message: dict) -> None:
                     f'Напишите мне в личку: @{users.get_bot_username(ctx)}',
                     {'reply_to_message_id': message.get('message_id')})
             return
+
+        # Чат «Чат-бот»: каждое сообщение пользователя (включая заявку
+        # текстом) → chat_messages, вкладка «Чат-бот» в приложении.
+        chat.log_incoming(ctx, user_id, text)
 
         current_step = users.get_user_state(ctx, user_id)
 
@@ -565,6 +581,11 @@ def handle_message(ctx: BotContext, message: dict) -> None:
                             command = button['command']
                             if command == 'next':
                                 next_step = StepManager.get_next_step(ctx, current_step)
+                                # Кнопка «Далее» = шаг пройден (в т.ч. конец
+                                # воронки в else-ветке).
+                                send_block.run_step_send(
+                                    ctx, chat_id, user_id,
+                                    StepManager.get_step_data(ctx, current_step))
                                 if next_step > 0:
                                     users.set_user_state(ctx, user_id, next_step)
                                     steps.send_step_message(ctx, chat_id, next_step,
@@ -587,6 +608,10 @@ def handle_message(ctx: BotContext, message: dict) -> None:
                                 target = _int_or_0(result.get('step')) \
                                     or _int_or_0(button.get('step'))
                                 if target > 0 and target != current_step:
+                                    send_block.run_step_send(
+                                        ctx, chat_id, user_id,
+                                        StepManager.get_step_data(
+                                            ctx, current_step))
                                     users.set_user_state(ctx, user_id, target)
                                     steps.send_step_message(
                                         ctx, chat_id, target, user_id)
@@ -744,6 +769,9 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
                 ctx.tg.answer_callback_query(query_id, alert_text, True)
 
                 if check_step_number > 0 and check_step_number != current_step:
+                    send_block.run_step_send(
+                        ctx, chat_id, user_id,
+                        StepManager.get_step_data(ctx, current_step))
                     users.set_user_state(ctx, user_id, check_step_number)
                     method = _button_method(keyboard_data, row, col)
                     if method == 'update step':
@@ -800,11 +828,20 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
             if result.get('success'):
                 ctx.tg.answer_callback_query(
                     query_id, alert_text or '✅ Оплачено!', True)
+                # Заявка кнопкой — тоже в чат «Чат-бот».
+                chat.log_incoming(
+                    ctx, user_id,
+                    f'💳 Заявка (покупка на {price})'
+                    + (f' — {message_text}' if message_text else ''),
+                )
                 keyboards.process_button_action(ctx.tg, keyboard_data,
                                                 chat_id, message_id,
                                                 action, row, col)
                 if target_step > 0 and target_step != current_step:
                     method = _button_method(keyboard_data, row, col)
+                    send_block.run_step_send(
+                        ctx, chat_id, user_id,
+                        StepManager.get_step_data(ctx, current_step))
                     users.set_user_state(ctx, user_id, target_step)
                     if method == 'update step' and message_id:
                         steps.update_step_message(ctx, chat_id, message_id,
@@ -861,6 +898,9 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
 
             if button_step_number > 0 and button_step_number != current_step:
                 method = _button_method(keyboard_data, row, col)
+                send_block.run_step_send(
+                    ctx, chat_id, user_id,
+                    StepManager.get_step_data(ctx, current_step))
                 users.set_user_state(ctx, user_id, button_step_number)
                 if method == 'update step':
                     steps.update_step_message(ctx, chat_id, message_id,
@@ -887,6 +927,10 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
 
             if command == 'next':
                 next_step = StepManager.get_next_step(ctx, current_step)
+                # Инлайн «Далее» = шаг пройден (в т.ч. конец воронки).
+                send_block.run_step_send(
+                    ctx, chat_id, user_id,
+                    StepManager.get_step_data(ctx, current_step))
                 if next_step > 0:
                     users.set_user_state(ctx, user_id, next_step)
                     steps.send_step_message(ctx, chat_id, next_step, user_id)
@@ -909,6 +953,9 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
                 if target_step > 0 and target_step != current_step:
                     method = _button_method(keyboard_data, row, col)
                     delay = _button_delay(keyboard_data, row, col)
+                    send_block.run_step_send(
+                        ctx, chat_id, user_id,
+                        StepManager.get_step_data(ctx, current_step))
                     if delay > 0:
                         timer = threading.Timer(
                             delay, _delayed_goto,

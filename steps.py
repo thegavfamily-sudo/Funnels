@@ -33,6 +33,7 @@ import effects
 import input_format
 import functions
 import keyboards
+import send_block
 import users
 from step_model import (Step, advent_current_day, split_advent_prize,
                         valid_http_url)
@@ -1577,6 +1578,8 @@ def process_dice_result(ctx: BotContext, message_id: Any) -> bool:
             next_step = StepManager.get_next_step(ctx, step.number)
 
         dice_result['processed'] = True
+        # Секция «Отправить»: бросок сделан, теги/calc/функции уже отработали.
+        send_block.run_step_send(ctx, chat_id, user_id, step)
         # Пауза после броска: анимацию handle_dice_message уже выждал,
         # здесь ~1 с до отправки следующего шага (как в предпросмотре).
         time.sleep(1)
@@ -1654,6 +1657,9 @@ def process_poll_result(ctx: BotContext, poll_id: str, target: str = 'poll') -> 
                 next_step = StepManager.get_next_step(ctx, step.number)
 
         poll_result['processed'] = True
+        # Секция «Отправить»: ответ принят, теги/calc/функции отработали.
+        send_block.run_step_send(ctx, poll_result['chatId'],
+                                 poll_result['userId'], step)
         time.sleep(0.5)
 
         if next_step > 0:
@@ -2230,6 +2236,9 @@ def _url_auto_fire(ctx: BotContext, chat_id, step_number: int,
     try:
         if users.get_user_state(ctx, user_id) != step_number:
             return
+        # Секция «Отправить»: url-кнопка уводит с шага.
+        send_block.run_step_send(ctx, chat_id, user_id,
+                                 StepManager.get_step_data(ctx, step_number))
         users.set_user_state(ctx, user_id, target)
         send_step_message(ctx, chat_id, target, user_id)
     except Exception as error:  # noqa: BLE001
@@ -2389,6 +2398,11 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
             time.sleep(step.delay)
 
         next_step = step.next if step.next is not None and step.next > 0 else 0
+
+        # Секция «Отправить»: решение «уходим с шага» принято (догрев может
+        # отложить только показ следующего шага, сам шаг уже пройден).
+        if next_step > 0 or step.next == 0:
+            send_block.run_step_send(ctx, chat_id, user_id, step)
 
         # Догрев (dogrev.py): для юзеров с меткой dogrev_sent перед отправкой
         # следующего шага проверяется лимит касаний; обычные

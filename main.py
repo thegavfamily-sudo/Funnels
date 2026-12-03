@@ -6,7 +6,8 @@
 # - реестр ботов и кэши funnels/steps/functions перечитываются из Supabase
 #   каждые SYNC_INTERVAL_SECONDS (config.py);
 # - маршрутизация апдейтов — порт doPost из apps_script/БОТ_готовый.gs:5359
-#   (message / callback_query / poll_answer; inline_query не нужен).
+#   (message / callback_query / poll_answer; плюс my_chat_member/chat_member
+#   для отметок блокировок и отписок — membership.py).
 #
 # Запуск:  python main.py
 # ============================================================================
@@ -20,8 +21,10 @@ from typing import Optional
 
 import config
 import broadcast
+import chat
 import dogrev
 import handlers
+import membership
 import steps
 from menu_button import apply_menu_settings
 from storage import BotContext, Storage
@@ -33,6 +36,13 @@ logging.basicConfig(
     format='%(asctime)s %(levelname)s %(name)s: %(message)s',
 )
 logger = logging.getLogger('main')
+
+# Явный список типов апдейтов: без него Telegram chat_member (уход из
+# канала → отметка отписки в membership.py) не отдаёт.
+ALLOWED_UPDATES = [
+    'message', 'callback_query', 'poll_answer',
+    'my_chat_member', 'chat_member',
+]
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +94,13 @@ def dispatch_update(ctx: BotContext, update: dict) -> None:
     if update.get('poll_answer'):
         dispatch_poll_answer(ctx, update['poll_answer'])
         return
+    # Состав аудитории: блокировка бота / отписка от канала (membership).
+    if update.get('my_chat_member'):
+        membership.handle_my_chat_member(ctx, update['my_chat_member'])
+        return
+    if update.get('chat_member'):
+        membership.handle_chat_member(ctx, update['chat_member'])
+        return
     if update.get('message'):
         if update['message'].get('dice'):
             return
@@ -128,7 +145,8 @@ class BotWorker:
         while not self._stop_event.is_set():
             try:
                 updates = self.ctx.tg.get_updates(
-                    offset=offset, timeout=config.POLL_TIMEOUT_SECONDS)
+                    offset=offset, timeout=config.POLL_TIMEOUT_SECONDS,
+                    allowed_updates=ALLOWED_UPDATES)
             except Exception as error:  # noqa: BLE001
                 logger.error('Бот %s: getUpdates: %s', self.ctx.bot_id, error)
                 time.sleep(3)
@@ -216,6 +234,10 @@ def main() -> None:
     # Рассылки: один фоновый поток на весь процесс.
     threading.Thread(target=broadcast.run_worker, args=(storage,),
                      daemon=True, name='broadcast').start()
+
+    # Чат «Чат-бот»: ответы оператора (pending) → Telegram.
+    threading.Thread(target=chat.run_worker, args=(storage,),
+                     daemon=True, name='chat').start()
 
     # Догрев: первый проход сразу после старта (доталкивание после
     # рестарта бота), дальше — раз в DOGREV_SCAN_SECONDS фоном,

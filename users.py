@@ -362,6 +362,12 @@ def get_all_user_tags(ctx: BotContext, user_id: Any) -> dict:
     for key, value in data.items():
         if key not in _INTERNAL_DATA_KEYS:
             tags[key] = value
+    # Алиасы в стиле приложения: {first_name}/{username}/{user_id} — те же
+    # значения, что у канонических {First name}/{Username}/… (чипы в
+    # редакторе контента вставляют snake_case, их же резолвит предпросмотр).
+    for display, key in _BASIC_TAG_KEYS.items():
+        if display in tags:
+            tags.setdefault(key, tags[display])
     return tags
 
 
