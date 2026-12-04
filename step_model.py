@@ -625,14 +625,12 @@ class Step:
     # Секция «Отправить» (send_block.py): срабатывает, когда пользователь
     # прошёл шаг (ответил/нажал кнопку/авто-переход).
     send_tg: bool = False              # отправить сообщение в Telegram
-    send_tg_mode: str = 'current'      # current — этому чату; users — выбранным
-                                       # из CRM; none — только уведомления
-    send_tg_users: list[str] = field(default_factory=list)  # id из CRM (CSV)
     send_tg_text: str = ''             # шаблон сообщения ({теги})
     send_notify: list[str] = field(default_factory=list)
-    #   Кому ещё уходит копия шаблона (CSV send_notify из редактора):
+    #   Кому уходит сообщение (CSV send_notify из редактора):
     #   'admin:<account_id>' | 'staff:<staff_id>' | числовой chat_id |
     #   '@username'. id резолвятся в send_block._resolve_notify_target.
+    #   Клиенту/подписчику воронки не отправляем.
     send_crm: bool = False             # создать/обновить сделку crm_deals
     send_crm_stage: str = ''           # этап канбана (stage_id)
     send_crm_solution: str = ''        # решение (CRM) для сделки; '' — первое
@@ -960,9 +958,6 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
 
     # Секция «Отправить» — плоские ключи send_* из редактора шага.
     step.send_tg = _as_bool(get_step_value(raw, 'send_tg'))
-    step.send_tg_mode = str(
-        get_step_value(raw, 'send_tg_mode') or '').strip() or 'current'
-    step.send_tg_users = _id_list(get_step_value(raw, 'send_tg_users'))
     step.send_tg_text = str(get_step_value(raw, 'send_tg_text') or '')
     step.send_notify = _id_list(get_step_value(raw, 'send_notify'))
     step.send_crm = _as_bool(get_step_value(raw, 'send_crm'))

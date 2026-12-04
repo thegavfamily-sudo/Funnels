@@ -8,14 +8,12 @@
 # детерминированный, upsert).
 #
 # Назначения (можно комбинировать):
-#   Telegram текущему чату   — send_tg + send_tg_mode='current';
-#   Telegram выбранным людям — send_tg_mode='users' + send_tg_users:
-#       строка в broadcasts (status=queued) отправит воркер broadcast.py;
-#       message.resolve_tags=True — {теги} резолвятся у каждого получателя;
-#   Telegram-уведомления     — send_tg + send_notify (CSV): копия шаблона
-#       с {тегами} ЗАПОЛНИВШЕГО ШАГ уходит admin:<account_id> /
-#       staff:<staff_id> / chat_id / @username (резолв в _resolve_notify_target);
-#       send_tg_mode='none' — клиенту не отправляем, только уведомления;
+#   Telegram выбранным получателям — send_tg + send_notify (CSV): шаблон
+#       с {тегами} заполнившего шаг уходит admin:<account_id> /
+#       staff:<staff_id> / chat_id / @username (резолв в
+#       _resolve_notify_target); отправка каждому по одному, сбой одного
+#       (403) не роняет остальных;
+#       КЛИЕНТУ / подписчику воронки НЕ отправляем — ни при каком режиме;
 #   CRM — upsert в crm_deals (deal_{funnel}_{user}: повторный проход
 #       обновляет ту же карточку); решение — send_crm_solution,
 #       иначе первое solution_ids воронки;
@@ -29,13 +27,12 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from typing import Any
 
 import requests
 
 import users
-from storage import BotContext, iso_now
+from storage import BotContext
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +40,16 @@ _API_TIMEOUT = 10
 
 
 def run_step_send(ctx: BotContext, chat_id, user_id: Any, step) -> None:
-    """Отправить назначения секции «Отправить» после прохождения шага."""
+    """Отправить назначения секции «Отправить» после прохождения шага.
+
+    chat_id — текущий чат пользователя; в Telegram НЕ используется:
+    клиенту/подписчику блок не отправляет (только send_notify).
+    """
     if step is None:
         return
     if step.send_tg and str(step.send_tg_text or '').strip():
         try:
-            _send_telegram(ctx, chat_id, user_id, step)
+            _send_telegram(ctx, user_id, step)
         except Exception as error:  # noqa: BLE001
             logger.error('[send] telegram шаг %s: %s', step.number, error)
     if step.send_crm:
@@ -67,19 +68,11 @@ def run_step_send(ctx: BotContext, chat_id, user_id: Any, step) -> None:
 # Telegram
 # ---------------------------------------------------------------------------
 
-def _send_telegram(ctx: BotContext, chat_id, user_id: Any, step) -> None:
+def _send_telegram(ctx: BotContext, user_id: Any, step) -> None:
+    """Шаблон → выбранным получателям (send_notify); клиенту не шлём."""
     text = str(step.send_tg_text or '').strip()
     if not text:
         return
-    if step.send_tg_mode == 'users':
-        targets = [uid for uid in step.send_tg_users if uid]
-        if targets:
-            _enqueue_broadcast(ctx, text, targets, step)
-    elif step.send_tg_mode != 'none':
-        if user_id and chat_id is not None:
-            resolved = users.replace_tags_in_text(ctx, text, user_id)
-            ctx.tg.send_message(chat_id, resolved)
-    # Копия о клиенте — сотрудникам/админу/чатам (send_notify).
     if step.send_notify:
         _send_notifications(ctx, text, user_id, step)
 
@@ -131,24 +124,6 @@ def _resolve_notify_target(client: Any, token: str) -> str:
             return ''
         return str(row.get('telegram_id') or '').strip()
     return token  # числовой chat_id или @username
-
-
-def _enqueue_broadcast(ctx: BotContext, text: str, targets: list[str],
-                       step) -> None:
-    """Строка в broadcasts: разошлёт воркер broadcast.py с {тегами} юзеров."""
-    row = {
-        'id': f'bc_step_{uuid.uuid4().hex[:12]}',
-        'funnel_id': ctx.funnel_id,
-        'name': f'Шаг {step.number}',
-        'message': {'type': 'text', 'text': text, 'resolve_tags': True},
-        'status': 'queued',
-        'total': 0,
-        'sent': 0,
-        'failed': 0,
-        'target_user_ids': targets,
-        'updated_at': iso_now(),
-    }
-    ctx.storage.client.upsert('broadcasts', [row])
 
 
 # ---------------------------------------------------------------------------

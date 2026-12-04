@@ -1,6 +1,6 @@
 # ============================================================================
 # test_send_block.py — секция «Отправить» шага: parse ключей send_* и
-# run_step_send (Telegram / broadcasts / crm_deals / API).
+# run_step_send (Telegram получателям / crm_deals / API; клиенту не шлём).
 #
 # Запуск:  python3 test_send_block.py   (из папки bot git/)
 # ============================================================================
@@ -104,38 +104,30 @@ class TestBuildStepSend(unittest.TestCase):
     def test_defaults_are_off(self):
         step = _step()
         self.assertFalse(step.send_tg)
-        self.assertEqual(step.send_tg_mode, 'current')
-        self.assertEqual(step.send_tg_users, [])
+        self.assertEqual(step.send_notify, [])
         self.assertFalse(step.send_crm)
         self.assertFalse(step.send_api)
 
     def test_keys_parsed(self):
         step = _step(
-            send_tg='TRUE', send_tg_mode='users',
-            send_tg_users='u1, u2',
+            send_tg='TRUE',
             send_tg_text='Привет {first_name}',
+            send_notify='staff:s1, -100999',
             send_crm='TRUE', send_crm_stage='st1',
             send_crm_title='{first_name}, заявка',
             send_api='TRUE', send_api_url='https://hooks.example/x',
             send_api_body='{"name": "{first_name}"}')
         self.assertTrue(step.send_tg)
-        self.assertEqual(step.send_tg_mode, 'users')
-        self.assertEqual(step.send_tg_users, ['u1', 'u2'])
+        self.assertEqual(step.send_notify, ['staff:s1', '-100999'])
         self.assertTrue(step.send_crm)
         self.assertEqual(step.send_crm_stage, 'st1')
         self.assertTrue(step.send_api)
         self.assertEqual(step.send_api_url, 'https://hooks.example/x')
 
-    def test_users_from_json_list(self):
-        step = _step(send_tg_users=['10', '20'])
-        self.assertEqual(step.send_tg_users, ['10', '20'])
-
     def test_notify_and_crm_solution_parsed(self):
         step = _step(
-            send_tg_mode='none',
             send_notify='admin:acc1, staff:s1, -100999',
             send_crm_solution='sol2')
-        self.assertEqual(step.send_tg_mode, 'none')
         self.assertEqual(step.send_notify,
                          ['admin:acc1', 'staff:s1', '-100999'])
         self.assertEqual(step.send_crm_solution, 'sol2')
@@ -159,35 +151,19 @@ class TestRunStepSend(unittest.TestCase):
         send_block.run_step_send(ctx, 77, 'u1', None)
         self.assertEqual(ctx.tg.sent, [])
 
-    def test_current_chat_message_with_tags(self):
+    def test_client_chat_never_gets_message(self):
+        # Даже legacy-шаг без send_notify: подписчику воронки не шлём.
         ctx = _ctx()
         step = _step(send_tg='TRUE', send_tg_text='Привет, {first_name}!')
         send_block.run_step_send(ctx, 77, 'u1', step)
-        self.assertEqual(ctx.tg.sent, [(77, 'Привет, Аня!')])
+        self.assertEqual(ctx.tg.sent, [])
         self.assertNotIn('broadcasts', ctx.storage.client.upserts)
 
-    def test_users_mode_enqueues_broadcast(self):
+    def test_legacy_mode_keys_do_not_send_to_client(self):
+        # Старые ключи (send_tg_mode/send_tg_users) рантаймом игнорируются.
         ctx = _ctx()
-        step = _step(send_tg='TRUE', send_tg_mode='users',
-                     send_tg_users='u1,u2',
-                     send_tg_text='Привет, {first_name}!')
-        send_block.run_step_send(ctx, 77, 'u1', step)
-        # Прямой отправки нет — строку разошлёт воркер.
-        self.assertEqual(ctx.tg.sent, [])
-        rows = ctx.storage.client.upserts['broadcasts']
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
-        self.assertEqual(row['status'], 'queued')
-        self.assertEqual(row['funnel_id'], 'f1')
-        self.assertEqual(row['target_user_ids'], ['u1', 'u2'])
-        self.assertEqual(row['message']['type'], 'text')
-        self.assertTrue(row['message']['resolve_tags'])
-        # Шаблон уходит сырым — {теги} резолвит воркер по каждому юзеру.
-        self.assertEqual(row['message']['text'], 'Привет, {first_name}!')
-
-    def test_users_mode_without_targets_is_noop(self):
-        ctx = _ctx()
-        step = _step(send_tg='TRUE', send_tg_mode='users', send_tg_users='')
+        step = _step(send_tg='TRUE', send_tg_mode='current',
+                     send_tg_users='u1,u2', send_tg_text='Привет!')
         send_block.run_step_send(ctx, 77, 'u1', step)
         self.assertEqual(ctx.tg.sent, [])
         self.assertNotIn('broadcasts', ctx.storage.client.upserts)
@@ -247,13 +223,17 @@ class TestRunStepSend(unittest.TestCase):
         post.return_value = mock.Mock(status_code=200)
         ctx = _ctx()
         ctx.storage.client.fail_tables = {'crm_deals'}
+        ctx.storage.client.tables = {
+            'accounts': [{'id': 'acc1', 'data': {'telegram_id': '111'}}],
+        }
         step = _step(send_tg='TRUE', send_tg_text='Ок',
+                     send_notify='admin:acc1',
                      send_crm='TRUE',
                      send_api='TRUE', send_api_url='https://hooks.example/x',
                      send_api_body='{}')
         send_block.run_step_send(ctx, 77, 'u1', step)
-        # Telegram отправился, crm упал в свой try, api всё равно отработал.
-        self.assertEqual(ctx.tg.sent, [(77, 'Ок')])
+        # Telegram отправился получателю, crm упал в свой try, api отработал.
+        self.assertEqual(ctx.tg.sent, [('111', 'Ок')])
         post.assert_called_once()
 
     def test_invalid_api_url_is_skipped(self):
@@ -286,15 +266,15 @@ class TestNotify(unittest.TestCase):
         self.assertEqual(step.send_notify,
                          ['admin:acc1', 'staff:s1', 'chat1'])
 
-    def test_notify_only_mode_skips_current_chat(self):
+    def test_message_goes_to_recipients_not_client(self):
         ctx = _ctx()
         self._seed(ctx)
-        step = _step(send_tg='TRUE', send_tg_mode='none',
+        step = _step(send_tg='TRUE',
                      send_notify='admin:acc1, staff:s1, staff:s2, staff:s3,'
                                  ' -100999, @mychan',
                      send_tg_text='Заявка: {first_name}')
         send_block.run_step_send(ctx, 77, 'u1', step)
-        # Клиенту (mode=none) не отправляем; staff:s2/s3 пропущены.
+        # Клиенту (chat 77) не отправляем; staff:s2/s3 пропущены.
         self.assertEqual(ctx.tg.sent, [
             ('111', 'Заявка: Аня'),
             ('222', 'Заявка: Аня'),
@@ -302,23 +282,20 @@ class TestNotify(unittest.TestCase):
             ('@mychan', 'Заявка: Аня'),
         ])
 
-    def test_notify_alongside_current_chat(self):
+    def test_message_goes_only_to_selected_recipients(self):
         ctx = _ctx()
         self._seed(ctx)
         step = _step(send_tg='TRUE', send_notify='admin:acc1',
                      send_tg_text='Привет, {first_name}!')
         send_block.run_step_send(ctx, 77, 'u1', step)
-        self.assertEqual(ctx.tg.sent, [
-            (77, 'Привет, Аня!'),
-            ('111', 'Привет, Аня!'),
-        ])
+        self.assertEqual(ctx.tg.sent, [('111', 'Привет, Аня!')])
 
     def test_missing_admin_id_is_skipped_without_error(self):
         ctx = _ctx()
         ctx.storage.client.tables = {
             'accounts': [{'id': 'acc1', 'data': {}}],
         }
-        step = _step(send_tg='TRUE', send_tg_mode='none',
+        step = _step(send_tg='TRUE',
                      send_notify='admin:acc1', send_tg_text='Тихо')
         send_block.run_step_send(ctx, 77, 'u1', step)
         self.assertEqual(ctx.tg.sent, [])
@@ -327,7 +304,7 @@ class TestNotify(unittest.TestCase):
         ctx = _ctx()
         self._seed(ctx)
         ctx.tg.fail_chats = {'111'}
-        step = _step(send_tg='TRUE', send_tg_mode='none',
+        step = _step(send_tg='TRUE',
                      send_notify='admin:acc1, staff:s1',
                      send_tg_text='Ок')
         send_block.run_step_send(ctx, 77, 'u1', step)
