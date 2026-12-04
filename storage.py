@@ -28,7 +28,8 @@ from typing import Any, Optional
 
 import config
 from function_seed import merge_function_seeds
-from step_model import Step, build_step, parse_step_number
+from step_model import (Step, build_step, normalize_step_method,
+                        parse_step_number)
 from supabase_client import SupabaseClient
 
 logger = logging.getLogger(__name__)
@@ -207,6 +208,8 @@ class Storage:
         self.funnel_names: dict[str, str] = {}          # funnel_id → name
         self.dogrev_raw: dict[str, Any] = {}            # funnel_id → data.dogrev
         self.chat_raw: dict[str, Any] = {}              # funnel_id → data.chat
+        # funnel_id → data.step_method: как показывать шаги по умолчанию
+        self.step_method_raw: dict[str, str] = {}
         self.functions_rows: list[dict] = []            # {id, funnel_id, data}
         self.cache_timestamp: float = 0.0
         # Status Inactive: воронки, чьи данные читаем из таблицы, без кэша
@@ -234,6 +237,7 @@ class Storage:
         funnel_names: dict[str, str] = {}
         dogrev_raw: dict[str, Any] = {}
         chat_raw: dict[str, Any] = {}
+        step_method_raw: dict[str, str] = {}
         direct: set[str] = set()
         for row in funnels:
             data = row.get('data') or {}
@@ -248,6 +252,9 @@ class Storage:
             # Настройки автоответов чата (funnels.data.chat) — их читает
             # chat.py при входящих сообщениях.
             chat_raw[funnel_id] = data.get('chat')
+            # Показ шагов по умолчанию (funnels.data.step_method).
+            step_method_raw[funnel_id] = normalize_step_method(
+                data.get('step_method'))
             if not is_funnel_served(row):
                 continue
             token = str(row.get('token') or '').strip()
@@ -318,6 +325,7 @@ class Storage:
             self.funnel_names = funnel_names
             self.dogrev_raw = dogrev_raw
             self.chat_raw = chat_raw
+            self.step_method_raw = step_method_raw
             self.functions_rows = normalized_functions
             self._direct_funnels = direct
             self.cache_timestamp = time.time()
@@ -338,6 +346,12 @@ class Storage:
         """funnels.data.dogrev (правила догрева) или None, если не заданы."""
         with self._lock:
             return self.dogrev_raw.get(funnel_id)
+
+    def get_step_method_default(self, funnel_id: str) -> str:
+        """funnels.data.step_method — как показывать шаги по умолчанию
+        ('' если не задано — вызывающий берёт 'step by step')."""
+        with self._lock:
+            return self.step_method_raw.get(funnel_id, '')
 
     def get_chat_cfg(self, funnel_id: str) -> dict:
         """funnels.data.chat — настройки автоответов чата ({} если нет)."""

@@ -88,6 +88,18 @@ def parse_delay(delay_value: Any) -> float:
     return delay if delay > 0 else 0
 
 
+def normalize_step_method(value: Any) -> str:
+    """Способ показа шага при переходе (поле step_method): '' | 'step by step'
+    | 'update step'. Значения те же, что method inline-кнопки; '' — взять
+    настройку воронки (steps.py), затем 'step by step'."""
+    text = str(value or '').strip().lower()
+    if text in config.INLINE_KEYBOARD_METHODS:
+        return text
+    if text == 'update':
+        return 'update step'
+    return ''
+
+
 def clean_file_id(file_id: Any) -> Any:
     """Порт Utils.cleanFileId: срезает 'File ID:' и подобные префиксы."""
     if not file_id or not isinstance(file_id, str):
@@ -620,6 +632,7 @@ class Step:
     next: Optional[int] = None         # явный переход; None → у интерактива current+1
     auto: bool = False                 # scroll == 'auto' — автопереход
     delay: float = 0.0                 # пауза перед автопереходом, сек
+    step_method: str = ''              # '' → настройка воронки, затем 'step by step'
     pin: bool = False                  # закрепить сообщение
     calc_formula: str = ''             # формула calc после реакции пользователя
     # Секция «Отправить» (send_block.py): срабатывает, когда пользователь
@@ -956,6 +969,7 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
 
     step.auto = str(get_step_value(raw, 'scroll') or '').strip().lower() == 'auto'
     step.delay = parse_delay(get_step_value(raw, 'delay'))
+    step.step_method = normalize_step_method(get_step_value(raw, 'step_method'))
 
     # Секция «Отправить» — плоские ключи send_* из редактора шага.
     step.send_tg = _as_bool(get_step_value(raw, 'send_tg'))

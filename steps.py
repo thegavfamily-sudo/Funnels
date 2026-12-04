@@ -2274,9 +2274,26 @@ def _schedule_url_auto(ctx: BotContext, chat_id, step_number: int,
             timer.start()
 
 
+def _effective_step_method(ctx: BotContext, step: Step) -> str:
+    """Как показывать следующий шаг при автопереходе: поле шага
+    step_method → настройка воронки (funnels.data.step_method) →
+    'step by step'."""
+    if step.step_method:
+        return step.step_method
+    getter = getattr(ctx.storage, 'get_step_method_default', None)
+    default = getter(ctx.funnel_id) if callable(getter) else ''
+    return default or 'step by step'
+
+
 def send_step_message(ctx: BotContext, chat_id, step_number: int,
-                      user_id: Any = None) -> None:
-    """Порт MessageHandler.sendStepMessage (:5503) — диспетчер типов шагов."""
+                      user_id: Any = None,
+                      replace_message_id: Any = None) -> None:
+    """Порт MessageHandler.sendStepMessage (:5503) — диспетчер типов шагов.
+
+    replace_message_id — сообщение предыдущего шага, которое нужно заменить
+    этим шагом (метод 'update step' у автоперехода); None — как раньше,
+    новым сообщением.
+    """
     step = StepManager.get_step_data(ctx, step_number)
     if not step:
         ctx.tg.send_message(
@@ -2308,6 +2325,26 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
     if step.type == 'advent':
         options['reply_markup'] = build_advent_keyboard(ctx, step, user_id)
 
+    # Замена текущего сообщения (метод 'update step' у автоперехода):
+    # править можно только текстовый шаг без reply-клавиатуры — иначе
+    # старое удаляем и шлём как обычно (как update_step_message для медиа).
+    replace_id = replace_message_id
+    if replace_id:
+        _markup = options.get('reply_markup') or {}
+        _non_editable = (step.type in config.MEDIA_TYPES
+                         or (isinstance(_markup, dict)
+                             and 'keyboard' in _markup))
+        if _non_editable:
+            ctx.tg.delete_message(chat_id, replace_id)
+            replace_id = None
+        elif 'reply_markup' not in options:
+            # Без клавиатуры — снять старую inline-клавиатуру с сообщения.
+            options['reply_markup'] = {'inline_keyboard': []}
+
+    # id показанного сообщения шага — его заменит следующий шаг при
+    # методе 'update step'; None (медиа/опросы) — переход новым сообщением.
+    shown_id: Any = None
+
     has_effects = effects.has_effects(step.text)
 
     processed_text = step.text
@@ -2338,13 +2375,31 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
         message_text = processed_text or ''
         if message_text.strip() != '':
             if not has_effects:
-                message_id = ctx.tg.send_message(chat_id, message_text, options)
-                _pin_if_needed(ctx, chat_id, message_id, step.pin)
+                if replace_id:
+                    # Метод 'update step': правим текущее сообщение.
+                    try:
+                        ctx.tg.edit_message_text(chat_id, replace_id,
+                                                 message_text, options)
+                        _pin_if_needed(ctx, chat_id, replace_id, step.pin)
+                        shown_id = replace_id
+                    except Exception:  # noqa: BLE001 — правка не удалась
+                        replace_id = None
+                if shown_id is None:
+                    shown_id = ctx.tg.send_message(chat_id, message_text,
+                                                   options)
+                    _pin_if_needed(ctx, chat_id, shown_id, step.pin)
             else:
                 try:
                     initial_text = effects.get_initial_text(message_text)
-                    initial_message_id = ctx.tg.send_message(
-                        chat_id, initial_text if initial_text else ' ', options)
+                    if replace_id:
+                        ctx.tg.edit_message_text(
+                            chat_id, replace_id,
+                            initial_text if initial_text else ' ', options)
+                        initial_message_id = replace_id
+                    else:
+                        initial_message_id = ctx.tg.send_message(
+                            chat_id, initial_text if initial_text else ' ',
+                            options)
 
                     if initial_message_id:
                         time.sleep(0.5)
@@ -2361,6 +2416,7 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
                             if final_text and final_text.strip() != '':
                                 ctx.tg.edit_message_text(chat_id, initial_message_id,
                                                          final_text, options)
+                        shown_id = initial_message_id
                 except Exception:  # noqa: BLE001
                     ctx.tg.send_message(chat_id,
                                         effects.get_final_text(message_text),
@@ -2385,12 +2441,19 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
     if user_id:
         send_block.run_step_send(ctx, chat_id, user_id, step, on_show=True)
 
+    # Как показать переход с этого шага: 'update step' — следующий шаг
+    # заменяет текущее сообщение, иначе — новое (как раньше).
+    step_replace = (shown_id
+                    if _effective_step_method(ctx, step) == 'update step'
+                    else None)
+
     # Ветка condition с триггером «шаг» перекрывает авто-next.
     if user_id and trigger_branch > 0 \
             and step.type not in ('dice', 'poll', 'quiz'):
         if trigger_branch != step_number:
             users.set_user_state(ctx, user_id, trigger_branch)
-            send_step_message(ctx, chat_id, trigger_branch, user_id)
+            send_step_message(ctx, chat_id, trigger_branch, user_id,
+                              step_replace)
         return
 
     # Автопереход только при scroll=auto И явно заданном next_step > 0.
@@ -2420,7 +2483,7 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
                                              next_step):
                 return
             users.set_user_state(ctx, user_id, next_step)
-            send_step_message(ctx, chat_id, next_step, user_id)
+            send_step_message(ctx, chat_id, next_step, user_id, step_replace)
         elif step.next == 0:
             if not dogrev.allow_auto_advance(ctx, user_id, step_number, 0):
                 return
