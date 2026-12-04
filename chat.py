@@ -1,9 +1,9 @@
 # ============================================================================
 # chat.py — чат «Чат-бот» (таблица chat_messages)
 #
-# Входящие: handlers.handle_message вызывает log_incoming — каждое
+# Входящие: handlers.handle_message вызывает log_incoming_async — каждое
 # сообщение пользователя (и его заявка текстом) попадает в chat_messages
-# (direction='in'), откуда его видит вкладка «Чат-бот» в приложении.
+# (direction='in') фоном, откуда его видит вкладка «Чат-бот» в приложении.
 #
 # Автоответы (настройки чата — funnel.data['chat'], их правит лист
 # со шестерёнки во вкладке «Чат-бот»):
@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
 from typing import Any, Optional
 
+import config
+from shard_pool import ShardPool
 from storage import Storage
 from telegram_api import TelegramAPI
 
@@ -109,6 +112,29 @@ def log_incoming(ctx: Any, user_id: Any, text: str) -> None:
         logger.info('[chat] автоответ для %s: %s', user_id, auto_text[:60])
     except Exception as error:  # noqa: BLE001
         logger.error('[chat] автоответ не поставлен в очередь: %s', error)
+
+
+# ---------------------------------------------------------------------------
+# Фоновая запись входящих: бот отвечает СРАЗУ, история пишется в фоне.
+# Шард по user_id: сообщения одного пользователя пишутся по порядку,
+# пользователи между собой параллельны. log_incoming остаётся
+# синхронным — его зовут тесты и воркер.
+# ---------------------------------------------------------------------------
+
+_inbox_pool: Optional[ShardPool] = None
+_inbox_lock = threading.Lock()
+
+
+def log_incoming_async(ctx: Any, user_id: Any, text: str) -> None:
+    """Поставить запись входящего в фон — не блокирует ответ бота."""
+    global _inbox_pool
+    if not str(text or '').strip() or not user_id:
+        return
+    with _inbox_lock:
+        if _inbox_pool is None:
+            _inbox_pool = ShardPool('chat-inbox', config.CHAT_POOL_SIZE)
+    _inbox_pool.submit(user_id, lambda c=ctx, u=user_id, t=text:
+                       log_incoming(c, u, t))
 
 
 def _auto_reply_text(ctx: Any, *, is_first: bool,

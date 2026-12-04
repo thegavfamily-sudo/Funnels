@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Optional
 
 import requests
@@ -24,7 +25,16 @@ class TelegramAPI:
         self.token = token
         self.base_url = f'{API_BASE}/bot{token}'
         self.timeout = timeout
-        self._session = requests.Session()
+        # Сессия на поток: send_request зовут несколько шардов пула
+        # одновременно, а requests.Session не потокобезопасен.
+        self._thread_local = threading.local()
+
+    def _session(self) -> requests.Session:
+        session = getattr(self._thread_local, 'session', None)
+        if session is None:
+            session = requests.Session()
+            self._thread_local.session = session
+        return session
 
     # -- low level ----------------------------------------------------------
 
@@ -34,11 +44,11 @@ class TelegramAPI:
         url = f'{self.base_url}/{method}'
         try:
             if files:
-                resp = self._session.post(url, data=payload or {}, files=files,
-                                          timeout=self.timeout)
+                resp = self._session().post(url, data=payload or {}, files=files,
+                                            timeout=self.timeout)
             else:
-                resp = self._session.post(url, json=payload or {},
-                                          timeout=self.timeout)
+                resp = self._session().post(url, json=payload or {},
+                                            timeout=self.timeout)
             return resp.json()
         except Exception as error:  # noqa: BLE001 — как muteHttpExceptions в оригинале
             return {'ok': False, 'description': str(error)}

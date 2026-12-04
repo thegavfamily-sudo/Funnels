@@ -30,8 +30,17 @@ class SupabaseClient:
             'Content-Type': 'application/json',
             'Accept': 'application/json',
         }
-        self._session = requests.Session()
-        self._lock = threading.Lock()
+        # Сессия на поток: requests.Session не потокобезопасен, а общая
+        # блокировка вокруг запроса сериализовала ВСЕ потоки процесса
+        # (бот ждал опрос рассылок/чата и refresh) — её больше нет.
+        self._thread_local = threading.local()
+
+    def _session(self) -> requests.Session:
+        session = getattr(self._thread_local, 'session', None)
+        if session is None:
+            session = requests.Session()
+            self._thread_local.session = session
+        return session
 
     # -- low level ----------------------------------------------------------
 
@@ -41,11 +50,10 @@ class SupabaseClient:
         merged = dict(self._headers)
         if headers:
             merged.update(headers)
-        with self._lock:
-            resp = self._session.request(
-                method, url, params=params, json=json_body,
-                headers=merged, timeout=self.timeout,
-            )
+        resp = self._session().request(
+            method, url, params=params, json=json_body,
+            headers=merged, timeout=self.timeout,
+        )
         if resp.status_code >= 400:
             raise SupabaseError(
                 f'{method} {path} -> {resp.status_code}: {resp.text[:500]}'

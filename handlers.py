@@ -524,7 +524,8 @@ def handle_message(ctx: BotContext, message: dict) -> None:
 
         # Чат «Чат-бот»: каждое сообщение пользователя (включая заявку
         # текстом) → chat_messages, вкладка «Чат-бот» в приложении.
-        chat.log_incoming(ctx, user_id, text)
+        # В фон: запись истории не должна задерживать ответ бота.
+        chat.log_incoming_async(ctx, user_id, text)
 
         current_step = users.get_user_state(ctx, user_id)
 
@@ -828,8 +829,8 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
             if result.get('success'):
                 ctx.tg.answer_callback_query(
                     query_id, alert_text or '✅ Оплачено!', True)
-                # Заявка кнопкой — тоже в чат «Чат-бот».
-                chat.log_incoming(
+                # Заявка кнопкой — тоже в чат «Чат-бот» (в фон).
+                chat.log_incoming_async(
                     ctx, user_id,
                     f'💳 Заявка (покупка на {price})'
                     + (f' — {message_text}' if message_text else ''),

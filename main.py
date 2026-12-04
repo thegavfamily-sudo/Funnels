@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import config
 import broadcast
@@ -27,6 +27,7 @@ import handlers
 import membership
 import steps
 from menu_button import apply_menu_settings
+from shard_pool import ShardPool
 from storage import BotContext, Storage
 from supabase_client import SupabaseClient
 from telegram_api import TelegramAPI
@@ -113,6 +114,33 @@ def dispatch_update(ctx: BotContext, update: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Пул обработки апдейтов (шарды по пользователю)
+# ---------------------------------------------------------------------------
+
+def update_shard_key(update: dict) -> Any:
+    """Ключ шарда = пользователь-инициатор: апдейты одного пользователя
+    обрабатываются строго по порядку (гол state-машины шага), разные
+    пользователи — параллельно. Для системных апдейтов (chat_member и т.п.)
+    берём затронутого юзера, без него — chat_id / update_id."""
+    for part in ('message', 'callback_query', 'my_chat_member',
+                 'chat_member'):
+        block = update.get(part)
+        if isinstance(block, dict):
+            user = block.get('from') or block.get('user')
+            if isinstance(user, dict) and user.get('id') is not None:
+                return user['id']
+            chat = block.get('chat')
+            if isinstance(chat, dict) and chat.get('id') is not None:
+                return chat['id']
+    poll = update.get('poll_answer')
+    if isinstance(poll, dict):
+        user = poll.get('user') or {}
+        if user.get('id') is not None:
+            return user['id']
+    return update.get('update_id')
+
+
+# ---------------------------------------------------------------------------
 # Поток бота (long polling)
 # ---------------------------------------------------------------------------
 
@@ -120,6 +148,10 @@ class BotWorker:
     def __init__(self, ctx: BotContext):
         self.ctx = ctx
         self._stop_event = threading.Event()
+        # Пул шардов: getUpdates остаётся последовательным (offset строго
+        # по порядку), обработка уходит в шард пользователя — один
+        # тормозящий юзер (sleep шага, анимация, сеть) не блокирует остальных.
+        self.pool = ShardPool(f'bot-{ctx.bot_id}', config.UPDATE_POOL_SIZE)
         self.thread = threading.Thread(
             target=self._run, name=f'bot-{ctx.bot_id}', daemon=True)
 
@@ -133,6 +165,7 @@ class BotWorker:
 
     def join(self, timeout: float = 35.0) -> None:
         self.thread.join(timeout=timeout)
+        self.pool.stop(timeout=10.0)
 
     def _run(self) -> None:
         # Синяя кнопка меню — применить один раз при старте потока.
@@ -161,11 +194,18 @@ class BotWorker:
                 offset = update['update_id'] + 1
                 if self._stop_event.is_set():
                     break
-                try:
-                    dispatch_update(self.ctx, update)
-                except Exception as error:  # noqa: BLE001
-                    logger.error('Бот %s: ошибка обработки апдейта: %s',
-                                 self.ctx.bot_id, error)
+                # Offset уже сдвинут — апдейт не переиграем; ошибки логирует
+                # пул, очередь бота при этом не встаёт.
+                self.pool.submit(
+                    update_shard_key(update),
+                    lambda u=update: self._dispatch(u))
+
+    def _dispatch(self, update: dict) -> None:
+        try:
+            dispatch_update(self.ctx, update)
+        except Exception as error:  # noqa: BLE001
+            logger.error('Бот %s: ошибка обработки апдейта: %s',
+                         self.ctx.bot_id, error)
 
 
 # ---------------------------------------------------------------------------
