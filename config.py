@@ -135,3 +135,11 @@ BARCODE_CONFIG = {
 
 # Фолбэк-имя бота для реферал-ссылок (как в оригинале).
 DEFAULT_BOT_USERNAME = 'Constructortel_bot'
+
+# ---------------------------------------------------------------------------
+# Внешние мессенджеры секции «Отправить» (send_messenger = 'max' | 'vk').
+# Токены ботов — только из окружения / .env, не из git.
+# ---------------------------------------------------------------------------
+MAX_TOKEN = os.environ.get('MAX_TOKEN', '')
+VK_TOKEN = os.environ.get('VK_TOKEN', '')
+VK_API_VERSION = os.environ.get('VK_API_VERSION', '5.199')

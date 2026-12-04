@@ -2,8 +2,9 @@
 # send_block.py — секция «Отправить» шага воронки
 #
 # Настройки — плоские ключи send_* в data шага (их пишет редактор шага).
-# Срабатывает при каждом проходе шага: ответ на форму, кнопка, авто-переход
-# (точки вызова — handlers.py/steps.py). Повторный проход отправляет ещё раз —
+# Две фазы: простые шаги — при ПОКАЗЕ (steps.send_step_message /
+# update_step_message, on_show=True), input/dice/poll/quiz — после ответа
+# (точки вызова handlers.py/steps.py). Повторный проход отправляет ещё раз —
 # намеренно, без дедупликации; сделка в CRM и так не дублируется (id
 # детерминированный, upsert).
 #
@@ -39,19 +40,35 @@ logger = logging.getLogger(__name__)
 _API_TIMEOUT = 10
 
 
-def run_step_send(ctx: BotContext, chat_id, user_id: Any, step) -> None:
-    """Отправить назначения секции «Отправить» после прохождения шага.
+def run_step_send(ctx: BotContext, chat_id, user_id: Any, step,
+                  on_show: bool = False) -> None:
+    """Отправить назначения секции «Отправить» для шага.
 
+    Две фазы, чтобы уведомление уходило с ЛЮБОГО шага и без дублей:
+      on_show=True  — шаг показан (send_step_message/update_step_message);
+                      шлём всё, кроме input/dice/poll/quiz (им нужен
+                      ответ пользователя, теги ещё не собраны);
+      on_show=False — выход с шага (переход/ответ); простым шагам
+                      здесь нечего слать — они уже отправлены при показе.
     chat_id — текущий чат пользователя; в Telegram НЕ используется:
     клиенту/подписчику блок не отправляет (только send_notify).
     """
     if step is None:
         return
+    completes_input = step.type in ('input', 'dice', 'poll', 'quiz')
+    if on_show == completes_input:
+        return
     if step.send_tg and str(step.send_tg_text or '').strip():
+        msr = str(getattr(step, 'send_messenger', 'tg') or 'tg').strip().lower()
         try:
-            _send_telegram(ctx, user_id, step)
+            if msr == 'max':
+                _send_max(ctx, user_id, step)
+            elif msr == 'vk':
+                _send_vk(ctx, user_id, step)
+            else:
+                _send_telegram(ctx, user_id, step)
         except Exception as error:  # noqa: BLE001
-            logger.error('[send] telegram шаг %s: %s', step.number, error)
+            logger.error('[send] %s шаг %s: %s', msr, step.number, error)
     if step.send_crm:
         try:
             _upsert_crm_deal(ctx, user_id, step)
@@ -74,10 +91,11 @@ def _send_telegram(ctx: BotContext, user_id: Any, step) -> None:
     if not text:
         return
     if step.send_notify:
-        _send_notifications(ctx, text, user_id, step)
+        _send_notifications(ctx, text, user_id, step, 'tg')
 
 
-def _send_notifications(ctx: BotContext, text: str, user_id: Any, step) -> None:
+def _send_notifications(ctx: BotContext, text: str, user_id: Any, step,
+                        messenger: str = 'tg') -> None:
     """send_notify: {теги} по заполнившему шаг, отправка каждому получателю.
 
     Сбой одного (403 — не писал боту, нет в группе) не роняет остальных.
@@ -86,7 +104,7 @@ def _send_notifications(ctx: BotContext, text: str, user_id: Any, step) -> None:
         else text
     client = ctx.storage.client
     for token in step.send_notify:
-        target = _resolve_notify_target(client, token)
+        target = _resolve_notify_target(client, token, messenger)
         if not target:
             logger.warning(
                 '[send] уведомление %s: нет Telegram ID (профиль пуст или '
@@ -99,11 +117,17 @@ def _send_notifications(ctx: BotContext, text: str, user_id: Any, step) -> None:
                            target, step.number, error)
 
 
-def _resolve_notify_target(client: Any, token: str) -> str:
-    """Токен send_notify → chat_id для TelegramAPI ('' — не удалось)."""
+def _resolve_notify_target(client: Any, token: str,
+                           messenger: str = 'tg') -> str:
+    """Токен send_notify → chat_id для мессенджера ('' — не удалось).
+
+    messenger: 'tg' | 'max' | 'vk' — admin:/staff: резолвятся по
+    accounts.data.{telegram_id,max_id,vk_id} / staff_users.{…}.
+    """
     token = str(token or '').strip()
     if not token:
         return ''
+    id_key = {'max': 'max_id', 'vk': 'vk_id'}.get(messenger, 'telegram_id')
     if token.startswith('admin:'):
         account_id = token[len('admin:'):].strip()
         if not account_id:
@@ -111,19 +135,99 @@ def _resolve_notify_target(client: Any, token: str) -> str:
         row = client.select_one('accounts', columns='id,data',
                                 filters={'id': f'eq.{account_id}'})
         data = (row or {}).get('data') or {}
-        return str(data.get('telegram_id') or '').strip()
+        return str(data.get(id_key) or '').strip()
     if token.startswith('staff:'):
         staff_id = token[len('staff:'):].strip()
         if not staff_id:
             return ''
         row = client.select_one('staff_users',
-                                columns='id,telegram_id,is_active',
+                                columns=f'id,{id_key},is_active',
                                 filters={'id': f'eq.{staff_id}'})
         if not row or not (row.get('is_active', True)
                            in (True, 'true', 'TRUE')):
             return ''
-        return str(row.get('telegram_id') or '').strip()
+        return str(row.get(id_key) or '').strip()
     return token  # числовой chat_id или @username
+
+
+# ---------------------------------------------------------------------------
+# MAX / ВКонтакте — те же send_tg_text + send_notify (ID/чаты мессенджера)
+# ---------------------------------------------------------------------------
+
+def _send_max(ctx: BotContext, user_id: Any, step) -> None:
+    """Отправка в MAX: POST botapi.max.ru, токен из config.MAX_TOKEN."""
+    text = str(step.send_tg_text or '').strip()
+    if not text:
+        return
+    if not step.send_notify:
+        logger.warning('[send] max: получатели не заданы — шаг %s',
+                       step.number)
+        return
+    import config
+    if not config.MAX_TOKEN:
+        logger.error('[send] max: MAX_TOKEN не задан — шаг %s', step.number)
+        return
+    resolved = users.replace_tags_in_text(ctx, text, user_id) if user_id \
+        else text
+    client = ctx.storage.client
+    for token in step.send_notify:
+        target = _resolve_notify_target(client, token, 'max')
+        if not target:
+            logger.warning('[send] max: у %s нет MAX ID — шаг %s',
+                           token, step.number)
+            continue
+        try:
+            resp = requests.post(
+                'https://botapi.max.ru/bot/v1/messages',
+                params={'token': config.MAX_TOKEN},
+                json={'chatIds': [target], 'text': resolved},
+                timeout=_API_TIMEOUT)
+            resp.raise_for_status()
+        except Exception as error:  # noqa: BLE001
+            logger.warning('[send] max → %s (шаг %s): %s',
+                           target, step.number, error)
+
+
+def _send_vk(ctx: BotContext, user_id: Any, step) -> None:
+    """Отправка ВК: messages.send, токен из config.VK_TOKEN."""
+    text = str(step.send_tg_text or '').strip()
+    if not text:
+        return
+    if not step.send_notify:
+        logger.warning('[send] vk: получатели не заданы — шаг %s',
+                       step.number)
+        return
+    import config
+    if not config.VK_TOKEN:
+        logger.error('[send] vk: VK_TOKEN не задан — шаг %s', step.number)
+        return
+    resolved = users.replace_tags_in_text(ctx, text, user_id) if user_id \
+        else text
+    import random
+    client = ctx.storage.client
+    for token in step.send_notify:
+        target = _resolve_notify_target(client, token, 'vk')
+        if not target:
+            logger.warning('[send] vk: у %s нет ВК ID — шаг %s',
+                           token, step.number)
+            continue
+        try:
+            resp = requests.post(
+                'https://api.vk.com/method/messages.send',
+                data={
+                    'access_token': config.VK_TOKEN,
+                    'peer_id': target,
+                    'message': resolved,
+                    'random_id': random.randint(1, 2**31),
+                    'v': config.VK_API_VERSION,
+                },
+                timeout=_API_TIMEOUT)
+            body = resp.json()
+            if 'error' in body:
+                raise RuntimeError(body['error'].get('error_msg', 'vk error'))
+        except Exception as error:  # noqa: BLE001
+            logger.warning('[send] vk → %s (шаг %s): %s',
+                           target, step.number, error)
 
 
 # ---------------------------------------------------------------------------

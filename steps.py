@@ -2378,6 +2378,13 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
         for msg in trig_msgs:
             ctx.tg.send_message(chat_id, msg)
 
+    # Секция «Отправить»: простой шаг показан — уведомление уходит сразу,
+    # не дожидаясь перехода (финальный шаг без кнопок и без auto иначе
+    # никогда не «проходится» и send не срабатывал). input/dice/poll/quiz —
+    # после ответа, там же их точка вызова.
+    if user_id:
+        send_block.run_step_send(ctx, chat_id, user_id, step, on_show=True)
+
     # Ветка condition с триггером «шаг» перекрывает авто-next.
     if user_id and trigger_branch > 0 \
             and step.type not in ('dice', 'poll', 'quiz'):
@@ -2477,6 +2484,10 @@ def update_step_message(ctx: BotContext, chat_id, message_id: int,
     if not has_effects:
         ctx.tg.edit_message_text(chat_id, message_id, message_text, options)
         _schedule_url_auto(ctx, chat_id, step_number, user_id, step)
+        # Секция «Отправить»: шаг показан редактированием — шлём сразу.
+        if user_id:
+            send_block.run_step_send(ctx, chat_id, user_id, step,
+                                     on_show=True)
         return
 
     try:
@@ -2494,6 +2505,10 @@ def update_step_message(ctx: BotContext, chat_id, message_id: int,
     except Exception:  # noqa: BLE001
         ctx.tg.edit_message_text(chat_id, message_id,
                                  effects.get_final_text(message_text), options)
+
+    # Секция «Отправить»: шаг показан (в т.ч. с эффектами) — шлём сразу.
+    if user_id:
+        send_block.run_step_send(ctx, chat_id, user_id, step, on_show=True)
     _schedule_url_auto(ctx, chat_id, step_number, user_id, step)
 
 

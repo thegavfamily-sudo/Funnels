@@ -624,7 +624,8 @@ class Step:
     calc_formula: str = ''             # формула calc после реакции пользователя
     # Секция «Отправить» (send_block.py): срабатывает, когда пользователь
     # прошёл шаг (ответил/нажал кнопку/авто-переход).
-    send_tg: bool = False              # отправить сообщение в Telegram
+    send_tg: bool = False              # отправить сообщение (включатель)
+    send_messenger: str = 'tg'         # куда: 'tg' | 'max' | 'vk'
     send_tg_text: str = ''             # шаблон сообщения ({теги})
     send_notify: list[str] = field(default_factory=list)
     #   Кому уходит сообщение (CSV send_notify из редактора):
@@ -958,6 +959,8 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
 
     # Секция «Отправить» — плоские ключи send_* из редактора шага.
     step.send_tg = _as_bool(get_step_value(raw, 'send_tg'))
+    msr = str(get_step_value(raw, 'send_messenger') or 'tg').strip().lower()
+    step.send_messenger = msr if msr in ('tg', 'max', 'vk') else 'tg'
     step.send_tg_text = str(get_step_value(raw, 'send_tg_text') or '')
     step.send_notify = _id_list(get_step_value(raw, 'send_notify'))
     step.send_crm = _as_bool(get_step_value(raw, 'send_crm'))
