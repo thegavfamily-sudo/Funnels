@@ -56,6 +56,50 @@ SHORT_CACHE_TTL_SECONDS = 5 * 60
 # Timeout long polling для getUpdates (секунды).
 POLL_TIMEOUT_SECONDS = 30
 
+# ---------------------------------------------------------------------------
+# Webhook Telegram (вместо long polling) — мгновенные входящие
+# ---------------------------------------------------------------------------
+# Режим A — хост сам ставит webhook (bothost и т.п.):
+#   WEBHOOK_LISTEN=1
+#   Публичный HTTPS берётся из панели хостинга; наш процесс только
+#   слушает :3000 и принимает POST (на любой путь).
+#
+# Режим B — webhook ставим сами:
+#   WEBHOOK_URL=https://bot-….bothost.tech
+#   → setWebhook {WEBHOOK_URL}/tg/{bot_id} + слушаем :3000
+#
+# Можно вместе: WEBHOOK_LISTEN=1 и WEBHOOK_URL=… (тогда регистрация своя).
+#
+# Для bothost (панель сама выдаёт HTTPS и сама ставит webhook), в env хоста:
+#   WEBHOOK_LISTEN=1
+WEBHOOK_URL = os.environ.get('WEBHOOK_URL', '').strip().rstrip('/')
+
+# 1/true — слушать HTTP, даже если WEBHOOK_URL пуст (хост уже setWebhook).
+WEBHOOK_LISTEN = os.environ.get('WEBHOOK_LISTEN', '').strip().lower() in (
+    '1', 'true', 'yes', 'on',
+)
+
+# Авто: URL задан → тоже слушаем.
+WEBHOOK_ENABLED = bool(WEBHOOK_URL) or WEBHOOK_LISTEN
+
+# Порт HTTP-сервера вебхука. bothost ждёт 3000; можно переопределить
+# WEBHOOK_PORT или стандартным для хостинга PORT.
+WEBHOOK_PORT = int(
+    os.environ.get('WEBHOOK_PORT')
+    or os.environ.get('PORT')
+    or '3000'
+)
+
+# Secret token Telegram (X-Telegram-Bot-Api-Secret-Token).
+# Пусто → при режиме B генерируется; при режиме A (хост ставит webhook)
+# secret не обязателен — хост может не передавать заголовок.
+WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '').strip()
+
+# Ставить setWebhook самим (нужен WEBHOOK_URL). 0 — только слушать.
+WEBHOOK_REGISTER = os.environ.get('WEBHOOK_REGISTER', '').strip().lower() not in (
+    '0', 'false', 'no', 'off',
+) and bool(WEBHOOK_URL)
+
 # Сколько потоков обрабатывает апдейты бота (шард по пользователю:
 # порядок сообщений одного пользователя сохраняется, разные пользователи
 # обрабатываются параллельно).

@@ -223,3 +223,26 @@ class TelegramAPI:
             payload['allowed_updates'] = allowed_updates
         result = self.send_request('getUpdates', payload)
         return result.get('result') if result.get('ok') else None
+
+    # -- webhook -----------------------------------------------------------
+
+    def set_webhook(self, url: str, secret_token: str = '',
+                    allowed_updates: Optional[list] = None) -> bool:
+        """Привязать webhook. Telegram шлёт secret в заголовке
+        X-Telegram-Bot-Api-Secret-Token."""
+        payload: dict[str, Any] = {'url': url, 'drop_pending_updates': False}
+        if secret_token:
+            payload['secret_token'] = secret_token
+        if allowed_updates is not None:
+            payload['allowed_updates'] = allowed_updates
+        result = self.send_request('setWebhook', payload)
+        if not result.get('ok'):
+            logger.warning('setWebhook %s: %s', url,
+                           result.get('description'))
+        return bool(result.get('ok'))
+
+    def delete_webhook(self) -> bool:
+        """Снять webhook — иначе getUpdates не работает."""
+        result = self.send_request('deleteWebhook',
+                                   {'drop_pending_updates': False})
+        return bool(result.get('ok'))

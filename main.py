@@ -1,8 +1,8 @@
 # ============================================================================
 # main.py — точка входа Python-бота
 #
-# - один поток (threading.Thread) на каждый активный бот (токен);
-# - getUpdates long polling с offset, timeout=30;
+# - режимы приёма апдейтов: getUpdates long polling (по умолчанию)
+#   или webhook (config.WEBHOOK_URL → webhook.py, POST /tg/{bot_id});
 # - реестр ботов и кэши funnels/steps/functions перечитываются из Supabase
 #   каждые SYNC_INTERVAL_SECONDS (config.py);
 # - маршрутизация апдейтов — порт doPost из apps_script/БОТ_готовый.gs:5359
@@ -28,6 +28,7 @@ import multichat
 import payments
 import publish_worker
 import steps
+import webhook
 from menu_button import apply_menu_settings
 from shard_pool import ShardPool
 from storage import BotContext, Storage
@@ -148,7 +149,7 @@ def update_shard_key(update: dict) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Поток бота (long polling)
+# Поток бота: long polling ИЛИ webhook (config.WEBHOOK_URL)
 # ---------------------------------------------------------------------------
 
 class BotWorker:
@@ -158,14 +159,16 @@ class BotWorker:
         # Пул шардов: getUpdates остаётся последовательным (offset строго
         # по порядку), обработка уходит в шард пользователя — один
         # тормозящий юзер (sleep шага, анимация, сеть) не блокирует остальных.
+        # В webhook-режиме пул принимает апдейты с HTTP-сервера.
         self.pool = ShardPool(f'bot-{ctx.bot_id}', config.UPDATE_POOL_SIZE)
         self.thread = threading.Thread(
             target=self._run, name=f'bot-{ctx.bot_id}', daemon=True)
 
     def start(self) -> None:
         self.thread.start()
-        logger.info('Бот %s запущен (воронка %s)', self.ctx.bot_id,
-                    self.ctx.funnel_id)
+        mode = 'webhook' if config.WEBHOOK_ENABLED else 'polling'
+        logger.info('Бот %s запущен (%s, воронка %s)', self.ctx.bot_id,
+                    mode, self.ctx.funnel_id)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -174,12 +177,34 @@ class BotWorker:
         self.thread.join(timeout=timeout)
         self.pool.stop(timeout=10.0)
 
+    def submit_update(self, update: dict) -> bool:
+        """Поставить апдейт из webhook в пул шардов. False — стоп."""
+        if self._stop_event.is_set():
+            return False
+        self.pool.submit(
+            update_shard_key(update),
+            lambda u=update: self._dispatch(u),
+        )
+        return True
+
     def _run(self) -> None:
         # Синяя кнопка меню — применить один раз при старте потока.
         try:
             apply_menu_settings(self.ctx)
         except Exception as error:  # noqa: BLE001
             logger.error('Бот %s: menu button: %s', self.ctx.bot_id, error)
+
+        # Webhook: Telegram пушит на HTTP-сервер, getUpdates не опрашиваем.
+        # (getUpdates и webhook одновременно нельзя — Telegram конфликтует.)
+        if config.WEBHOOK_ENABLED:
+            self._run_webhook()
+            return
+
+        # Polling: сначала снимаем webhook, иначе getUpdates молчит.
+        try:
+            self.ctx.tg.delete_webhook()
+        except Exception as error:  # noqa: BLE001
+            logger.error('Бот %s: deleteWebhook: %s', self.ctx.bot_id, error)
 
         offset: Optional[int] = None
         while not self._stop_event.is_set():
@@ -206,6 +231,40 @@ class BotWorker:
                 self.pool.submit(
                     update_shard_key(update),
                     lambda u=update: self._dispatch(u))
+
+    def _run_webhook(self) -> None:
+        # Регистрация setWebhook — только если задан WEBHOOK_URL
+        # (режим «мы ставим webhook»). Если webhook уже ставит хост
+        # (bothost, WEBHOOK_LISTEN=1 без URL) — не трогаем Telegram API.
+        if config.WEBHOOK_REGISTER and config.WEBHOOK_URL:
+            base = config.WEBHOOK_URL.rstrip('/')
+            url = f'{base}/tg/{self.ctx.bot_id}'
+            ok = self.ctx.tg.set_webhook(
+                url,
+                secret_token=config.WEBHOOK_SECRET,
+                allowed_updates=ALLOWED_UPDATES,
+            )
+            if not ok:
+                logger.error('Бот %s: setWebhook не прошёл (%s)',
+                             self.ctx.bot_id, url)
+            else:
+                logger.info('Бот %s: webhook %s', self.ctx.bot_id, url)
+        else:
+            logger.info(
+                'Бот %s: webhook-режим (регистрация на хосте/вне), '
+                'getUpdates выключен', self.ctx.bot_id)
+
+        while not self._stop_event.is_set():
+            time.sleep(0.5)
+
+        # Снимаем webhook только если ставили его сами.
+        if config.WEBHOOK_REGISTER and config.WEBHOOK_URL:
+            try:
+                self.ctx.tg.delete_webhook()
+                logger.info('Бот %s: webhook снят', self.ctx.bot_id)
+            except Exception as error:  # noqa: BLE001
+                logger.error('Бот %s: deleteWebhook: %s',
+                             self.ctx.bot_id, error)
 
     def _dispatch(self, update: dict) -> None:
         try:
@@ -263,6 +322,14 @@ def sync_bots(storage: Storage, workers: dict[str, BotWorker]) -> None:
 # Точка входа
 # ---------------------------------------------------------------------------
 
+def _ensure_webhook_secret() -> str:
+    """Секрет вебхука: из config или случайный на процесс."""
+    if config.WEBHOOK_SECRET:
+        return config.WEBHOOK_SECRET
+    import secrets
+    return secrets.token_urlsafe(32).replace('-', '').replace('_', '')[:64]
+
+
 def main() -> None:
     if 'YOUR-PROJECT' in config.SUPABASE_URL or not config.SUPABASE_SERVICE_KEY:
         logger.warning(
@@ -274,6 +341,48 @@ def main() -> None:
     storage.refresh()
 
     workers: dict[str, BotWorker] = {}
+
+    # Webhook-режим: HTTP-сервер принимает апдейты Telegram и раздаёт
+    # их по пулам ботов. Без WEBHOOK_ENABLED — обычный long polling.
+    webhook_server: Optional[webhook.WebhookServer] = None
+    if config.WEBHOOK_ENABLED:
+        require_secret = bool(config.WEBHOOK_REGISTER and config.WEBHOOK_URL)
+        if require_secret:
+            config.WEBHOOK_SECRET = _ensure_webhook_secret()
+
+        def _submit(bot_id: str, update: dict, path: str) -> bool:
+            # 1) bot_id из пути (/tg/123…)
+            if bot_id:
+                worker = workers.get(bot_id)
+                if worker and worker.submit_update(update):
+                    return True
+            # 2) токен в пути → сопоставление с активными ботами
+            token = webhook.path_token(path)
+            if token:
+                for worker in workers.values():
+                    if worker.ctx.token == token:
+                        return worker.submit_update(update)
+            # 3) один активный бот — берём его (bothost: один процесс)
+            if len(workers) == 1:
+                return next(iter(workers.values())).submit_update(update)
+            return False
+
+        webhook_server = webhook.WebhookServer(
+            config.WEBHOOK_PORT,
+            config.WEBHOOK_SECRET if require_secret else '',
+            _submit,
+            require_secret=require_secret,
+        )
+        webhook_server.start()
+        if config.WEBHOOK_REGISTER and config.WEBHOOK_URL:
+            logger.info('Webhook mode: %s/tg/{bot_id}, port %d (register)',
+                        config.WEBHOOK_URL, config.WEBHOOK_PORT)
+        else:
+            logger.info(
+                'Webhook listen-only: port %d (хост ставит setWebhook; '
+                'WEBHOOK_URL=%s)', config.WEBHOOK_PORT,
+                config.WEBHOOK_URL or '—')
+
     sync_bots(storage, workers)
     logger.info('Синхронизация каждые %d сек; активных ботов: %d',
                 config.SYNC_INTERVAL_SECONDS, len(workers))
@@ -310,6 +419,8 @@ def main() -> None:
             worker.stop()
         for worker in workers.values():
             worker.join()
+        if webhook_server:
+            webhook_server.stop()
 
 
 if __name__ == '__main__':
