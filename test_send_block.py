@@ -74,6 +74,7 @@ class _FakeStorage:
 class _FakeTg:
     def __init__(self):
         self.sent: list[tuple] = []
+        self.media: list[tuple] = []  # (method, payload)
         # chat_id, отправка в которые падает (403 и т.п.).
         self.fail_chats: set = set()
 
@@ -82,6 +83,12 @@ class _FakeTg:
             raise RuntimeError('Forbidden: bot was blocked')
         self.sent.append((chat_id, text))
         return 1
+
+    def send_request(self, method, payload=None):
+        if payload and payload.get('chat_id') in self.fail_chats:
+            raise RuntimeError('Forbidden: bot was blocked')
+        self.media.append((method, payload or {}))
+        return {'ok': True, 'result': {'message_id': 2}}
 
 
 def _ctx() -> BotContext:
@@ -309,6 +316,66 @@ class TestNotify(unittest.TestCase):
                      send_tg_text='Ок')
         send_block.run_step_send(ctx, 77, 'u1', step)
         self.assertEqual(ctx.tg.sent, [('222', 'Ок')])
+
+    def test_media_tag_sends_actual_file_not_file_id(self):
+        """Тег с JSON save_value_for_media → sendPhoto + подпись, не file_id."""
+        ctx = _ctx()
+        self._seed(ctx)
+        ctx.storage.user['data']['photo_answer'] = (
+            '{"type":"photo","file_id":"AgACPhoto1",'
+            '"file_unique_id":"u1","file_name":"cat.jpg"}')
+        step = _step(send_tg='TRUE', send_notify='admin:acc1',
+                     send_tg_text='Заявка: {photo_answer}')
+        send_block.run_step_send(ctx, 77, 'u1', step)
+
+        # Текст без JSON/file_id, с подписью.
+        self.assertEqual(ctx.tg.sent, [('111', 'Заявка: cat.jpg')])
+        # Реальный файл ушёл отдельным вызовом.
+        self.assertEqual(len(ctx.tg.media), 1)
+        method, payload = ctx.tg.media[0]
+        self.assertEqual(method, 'sendPhoto')
+        self.assertEqual(payload['chat_id'], '111')
+        self.assertEqual(payload['photo'], 'AgACPhoto1')
+        self.assertNotIn('file_id', str(ctx.tg.sent))
+
+    def test_document_tag_sends_send_document(self):
+        ctx = _ctx()
+        self._seed(ctx)
+        ctx.storage.user['data']['doc'] = (
+            '{"type":"document","file_id":"AgACDoc1","file_unique_id":"u2"}')
+        step = _step(send_tg='TRUE', send_notify='admin:acc1',
+                     send_tg_text='Файл: {doc}')
+        send_block.run_step_send(ctx, 77, 'u1', step)
+
+        self.assertEqual(ctx.tg.sent, [('111', 'Файл: документ')])
+        method, payload = ctx.tg.media[0]
+        self.assertEqual(method, 'sendDocument')
+        self.assertEqual(payload['document'], 'AgACDoc1')
+
+    def test_album_tag_sends_each_item(self):
+        ctx = _ctx()
+        self._seed(ctx)
+        ctx.storage.user['data']['pics'] = (
+            '{"type":"photo","items":['
+            '{"type":"photo","file_id":"A1","file_unique_id":"x"},'
+            '{"type":"photo","file_id":"A2","file_unique_id":"y"}]}')
+        step = _step(send_tg='TRUE', send_notify='admin:acc1',
+                     send_tg_text='Альбом: {pics}')
+        send_block.run_step_send(ctx, 77, 'u1', step)
+
+        self.assertEqual(ctx.tg.sent, [('111', 'Альбом: 2 файлов')])
+        self.assertEqual([m for m, _ in ctx.tg.media],
+                         ['sendPhoto', 'sendPhoto'])
+        self.assertEqual([p['photo'] for _, p in ctx.tg.media], ['A1', 'A2'])
+
+    def test_non_media_tags_still_resolve(self):
+        ctx = _ctx()
+        self._seed(ctx)
+        step = _step(send_tg='TRUE', send_notify='admin:acc1',
+                     send_tg_text='Имя: {first_name}')
+        send_block.run_step_send(ctx, 77, 'u1', step)
+        self.assertEqual(ctx.tg.sent, [('111', 'Имя: Аня')])
+        self.assertEqual(ctx.tg.media, [])
 
     def test_crm_solution_choice_and_fallback(self):
         ctx = _ctx()

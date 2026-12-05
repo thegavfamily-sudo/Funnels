@@ -2285,6 +2285,56 @@ def _effective_step_method(ctx: BotContext, step: Step) -> str:
     return default or 'step by step'
 
 
+def send_payment_message(ctx: BotContext, chat_id, step: Step, options: dict,
+                         user_id: Any, text: str = '') -> None:
+    """Шаг «Оплата»: текст шага (с его клавиатурой) + счёт Telegram.
+
+    Счёт шлётся отдельным сообщением (sendInvoice не редактирует текст).
+    Токен провайдера (ЮKassa) — funnels.data.payment_provider_token;
+    без него показываем подсказку вместо счёта. Переход по шагу происходит
+    только после успешной оплаты (payments.py → handle_successful_payment).
+    """
+    if text and text.strip():
+        ctx.tg.send_message(chat_id, text, options)
+
+    payment = step.payment
+    provider_token = str(ctx.config.get('payment_provider_token') or '').strip()
+    # Поле воронки: «ShopId:Секретный ключ» (ShopId нужен REST-вызовам
+    # мини-аппа); для sendInvoice Telegram нужен только секрет.
+    head, sep, tail = provider_token.partition(':')
+    if sep and head.isdigit() and len(head) >= 4:
+        provider_token = tail.strip()
+    if payment is None or payment.amount <= 0:
+        ctx.tg.send_message(
+            chat_id,
+            '<b>⚠️ Оплата не настроена</b>\n'
+            'Укажите сумму и название в шаге «Оплата».')
+        return
+    if not provider_token:
+        ctx.tg.send_message(
+            chat_id,
+            '<b>⚠️ Оплата не настроена</b>\n'
+            'Задайте токен ЮKassa в настройках воронки '
+            '(поле «Токен ЮKassa»).')
+        return
+
+    amount_minor = int(round(payment.amount * 100))
+    prices = [{'label': payment.title or 'Оплата', 'amount': amount_minor}]
+    title = payment.title or 'Оплата'
+    description = payment.description or ''
+    if user_id:
+        title = users.replace_tags_in_text(ctx, title, user_id)
+        description = users.replace_tags_in_text(ctx, description, user_id)
+    payload = f'pay:{ctx.funnel_id}:{step.number}:{user_id or ""}'
+    invoice_id = ctx.tg.send_invoice(
+        chat_id, title=title, description=description, payload=payload,
+        provider_token=provider_token, currency=payment.currency,
+        prices=prices,
+        start_parameter=f'fn{ctx.funnel_id}s{step.number}')
+    if invoice_id:
+        _pin_if_needed(ctx, chat_id, invoice_id, step.pin)
+
+
 def send_step_message(ctx: BotContext, chat_id, step_number: int,
                       user_id: Any = None,
                       replace_message_id: Any = None) -> None:
@@ -2362,6 +2412,14 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
 
     if step.type == 'barcode':
         send_barcode_message(ctx, chat_id, step, options, user_id)
+    elif step.type == 'payment':
+        # Замена предыдущего сообщения не работает со счётом — старое
+        # удаляем, дальше текст шага + invoice отдельными сообщениями.
+        if replace_id:
+            ctx.tg.delete_message(chat_id, replace_id)
+            replace_id = None
+        send_payment_message(ctx, chat_id, step, options, user_id,
+                             processed_text or '')
     elif step.type == 'poll':
         handle_poll_message(ctx, chat_id, step, options, user_id)
     elif step.type == 'quiz':
@@ -2449,7 +2507,7 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
 
     # Ветка condition с триггером «шаг» перекрывает авто-next.
     if user_id and trigger_branch > 0 \
-            and step.type not in ('dice', 'poll', 'quiz'):
+            and step.type not in ('dice', 'poll', 'quiz', 'payment'):
         if trigger_branch != step_number:
             users.set_user_state(ctx, user_id, trigger_branch)
             send_step_message(ctx, chat_id, trigger_branch, user_id,
@@ -2462,8 +2520,9 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
     # dice/poll/quiz переходят сами после броска/ответа (process_dice_result /
     # process_poll_result уже отправляют целевой шаг: маппинг, next_step или
     # конец воронки) — авто-блок здесь срабатывал бы до ответа и дублировал
-    # публикацию шага.
-    if user_id and step.auto and step.type not in ('dice', 'poll', 'quiz'):
+    # публикацию шага. payment — после успешной оплаты (payments.py).
+    if user_id and step.auto \
+            and step.type not in ('dice', 'poll', 'quiz', 'payment'):
         if step.delay > 0:
             time.sleep(step.delay)
 
@@ -2534,7 +2593,7 @@ def update_step_message(ctx: BotContext, chat_id, message_id: int,
     elif user_id:
         processed_text = users.replace_tags_in_text(ctx, step.text, user_id)
 
-    if step.type in ('barcode', 'poll', 'quiz', 'dice') \
+    if step.type in ('barcode', 'poll', 'quiz', 'dice', 'payment') \
             or step.type in config.MEDIA_TYPES:
         ctx.tg.delete_message(chat_id, message_id)
         send_step_message(ctx, chat_id, step_number, user_id)

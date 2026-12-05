@@ -128,6 +128,39 @@ class TelegramAPI:
                                    {'chat_id': chat_id, 'action': action_to_send})
         return bool(result.get('ok'))
 
+    def send_invoice(self, chat_id: Any, title: str, description: str,
+                     payload: str, provider_token: str, currency: str,
+                     prices: list[dict],
+                     start_parameter: str = '') -> Optional[int]:
+        """Счёт Telegram Bot Payments; None — API отклонил (лог ниже)."""
+        body: dict[str, Any] = {
+            'chat_id': chat_id,
+            'title': title,
+            'description': description,
+            'payload': payload,
+            'provider_token': provider_token,
+            'currency': currency,
+            'prices': prices,
+        }
+        if start_parameter:
+            body['start_parameter'] = start_parameter
+        result = self.send_request('sendInvoice', body)
+        if not result.get('ok'):
+            logger.error('sendInvoice failed: %s',
+                         result.get('description') or result)
+            return None
+        return result['result']['message_id']
+
+    def answer_pre_checkout_query(self, query_id: str, ok: bool = True,
+                                  error_message: str = '') -> None:
+        body: dict[str, Any] = {'pre_checkout_query_id': query_id, 'ok': ok}
+        if not ok and error_message:
+            body['error_message'] = error_message
+        result = self.send_request('answerPrecheckoutQuery', body)
+        if not result.get('ok'):
+            logger.error('answerPrecheckoutQuery failed: %s',
+                         result.get('description') or result)
+
     # -- edits / service ----------------------------------------------------
 
     def edit_message_text(self, chat_id: Any, message_id: int, new_text: str,

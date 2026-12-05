@@ -207,7 +207,6 @@ class Storage:
         self.system_messages_cache: dict[str, str] = {}
         self.funnel_names: dict[str, str] = {}          # funnel_id → name
         self.dogrev_raw: dict[str, Any] = {}            # funnel_id → data.dogrev
-        self.chat_raw: dict[str, Any] = {}              # funnel_id → data.chat
         # funnel_id → data.step_method: как показывать шаги по умолчанию
         self.step_method_raw: dict[str, str] = {}
         self.functions_rows: list[dict] = []            # {id, funnel_id, data}
@@ -225,6 +224,30 @@ class Storage:
 
     # -- refresh ------------------------------------------------------------
 
+    def _resolve_account_id(self, project_id: Any, org_id: Any) -> str:
+        """Владелец кабинета для платежей: project.created_by → участник орга."""
+        project_id = str(project_id or '').strip()
+        org_id = str(org_id or '').strip()
+        try:
+            if project_id:
+                project = self.client.select_one(
+                    'projects', columns='created_by,org_id',
+                    filters={'id': f'eq.{project_id}'})
+                if project:
+                    account_id = str(project.get('created_by') or '').strip()
+                    if account_id:
+                        return account_id
+                    org_id = org_id or str(project.get('org_id') or '').strip()
+            if org_id:
+                member = self.client.select_one(
+                    'org_members', columns='account_id',
+                    filters={'org_id': f'eq.{org_id}', 'is_active': 'eq.true'})
+                if member:
+                    return str(member.get('account_id') or '').strip()
+        except Exception as error:  # noqa: BLE001 — платежи и без account
+            logger.error('[resolveAccount] %s', error)
+        return ''
+
     def refresh(self) -> None:
         """Перечитать funnels/steps/functions и перестроить все кэши."""
         try:
@@ -236,7 +259,6 @@ class Storage:
         active: dict[str, dict] = {}
         funnel_names: dict[str, str] = {}
         dogrev_raw: dict[str, Any] = {}
-        chat_raw: dict[str, Any] = {}
         step_method_raw: dict[str, str] = {}
         direct: set[str] = set()
         for row in funnels:
@@ -249,9 +271,6 @@ class Storage:
             # Правила догрева (JSON из funnels.data) — их читает сканер
             # и хук авто-перехода (dogrev.py), без перезапуска потока бота.
             dogrev_raw[funnel_id] = data.get('dogrev')
-            # Настройки автоответов чата (funnels.data.chat) — их читает
-            # chat.py при входящих сообщениях.
-            chat_raw[funnel_id] = data.get('chat')
             # Показ шагов по умолчанию (funnels.data.step_method).
             step_method_raw[funnel_id] = normalize_step_method(
                 data.get('step_method'))
@@ -263,6 +282,13 @@ class Storage:
                 logger.error('[refresh] Invalid token for funnel %s', funnel_id)
                 continue
             flags = parse_bot_flags(data)
+            # Токен провайдера платежей (ЮKassa) — для шагов типа «Оплата».
+            flags['payment_provider_token'] = str(
+                data.get('payment_provider_token') or '').strip()
+            # Владелец кабинета воронки — куда пишутся платежи шага
+            # «Оплата» (projects.created_by, иначе первый участник орга).
+            flags['account_id'] = self._resolve_account_id(
+                row.get('project_id'), row.get('org_id'))
             if str(data.get('status') or '').strip().lower() == 'inactive':
                 direct.add(funnel_id)
             active[bot_id] = {
@@ -324,7 +350,6 @@ class Storage:
             self.system_messages_cache = system_messages
             self.funnel_names = funnel_names
             self.dogrev_raw = dogrev_raw
-            self.chat_raw = chat_raw
             self.step_method_raw = step_method_raw
             self.functions_rows = normalized_functions
             self._direct_funnels = direct
@@ -353,11 +378,6 @@ class Storage:
         with self._lock:
             return self.step_method_raw.get(funnel_id, '')
 
-    def get_chat_cfg(self, funnel_id: str) -> dict:
-        """funnels.data.chat — настройки автоответов чата ({} если нет)."""
-        with self._lock:
-            value = self.chat_raw.get(funnel_id)
-        return value if isinstance(value, dict) else {}
 
     def get_step(self, funnel_id: str, step_number: int) -> Optional[Step]:
         return self.steps_cache.get(f'{funnel_id}_{step_number}')

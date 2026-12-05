@@ -204,6 +204,50 @@ def save_value_for_media(media_type: str, media: dict) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
 
 
+def parse_stored_media(raw: Any) -> list[dict]:
+    """Сохранённый медиа-ответ (JSON-строка) → список items с file_id.
+
+    Один файл: {type, file_id, …}; альбом: {type, items: [{type, file_id}, …]}.
+    Не медиа / битый JSON → [].
+    """
+    if not isinstance(raw, str):
+        return []
+    text = raw.strip()
+    if not text.startswith('{'):
+        return []
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    items: list[dict] = []
+    if isinstance(payload.get('items'), list):
+        for entry in payload['items']:
+            if isinstance(entry, dict) and entry.get('file_id'):
+                item = dict(entry)
+                item.setdefault('type', payload.get('type') or '')
+                items.append(item)
+    elif payload.get('file_id'):
+        item = dict(payload)
+        item.setdefault('type', '')
+        items.append(item)
+    return [i for i in items if i.get('type') in MEDIA_FORMATS]
+
+
+def media_label(items: list[dict]) -> str:
+    """Человеческая подпись для текста уведомления вместо JSON/file_id."""
+    if not items:
+        return ''
+    if len(items) == 1:
+        name = str(items[0].get('file_name') or '').strip()
+        if name:
+            return name
+        kind = str(items[0].get('type') or '')
+        return FORMAT_LABELS.get(kind, kind).lower()
+    return f'{len(items)} файлов'
+
+
 def save_value_for_poll(poll: dict) -> str:
     """Опрос пользователя → JSON-строка {question, options}."""
     options = [o.get('text') or ''

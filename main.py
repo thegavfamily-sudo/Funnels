@@ -21,10 +21,10 @@ from typing import Any, Optional
 
 import config
 import broadcast
-import chat
 import dogrev
 import handlers
 import membership
+import payments
 import steps
 from menu_button import apply_menu_settings
 from shard_pool import ShardPool
@@ -43,6 +43,7 @@ logger = logging.getLogger('main')
 ALLOWED_UPDATES = [
     'message', 'callback_query', 'poll_answer',
     'my_chat_member', 'chat_member',
+    'pre_checkout_query',
 ]
 
 
@@ -110,6 +111,10 @@ def dispatch_update(ctx: BotContext, update: dict) -> None:
     if update.get('callback_query'):
         handlers.handle_callback_query(ctx, update['callback_query'])
         return
+    # Шаг «Оплата»: Telegram спрашивает «можно списать?» — ответ ok/error.
+    if update.get('pre_checkout_query'):
+        payments.handle_pre_checkout(ctx, update['pre_checkout_query'])
+        return
     # inline_query / edited_message / channel_post не обрабатываются
 
 
@@ -123,7 +128,7 @@ def update_shard_key(update: dict) -> Any:
     пользователи — параллельно. Для системных апдейтов (chat_member и т.п.)
     берём затронутого юзера, без него — chat_id / update_id."""
     for part in ('message', 'callback_query', 'my_chat_member',
-                 'chat_member'):
+                 'chat_member', 'pre_checkout_query'):
         block = update.get(part)
         if isinstance(block, dict):
             user = block.get('from') or block.get('user')
@@ -274,10 +279,6 @@ def main() -> None:
     # Рассылки: один фоновый поток на весь процесс.
     threading.Thread(target=broadcast.run_worker, args=(storage,),
                      daemon=True, name='broadcast').start()
-
-    # Чат «Чат-бот»: ответы оператора (pending) → Telegram.
-    threading.Thread(target=chat.run_worker, args=(storage,),
-                     daemon=True, name='chat').start()
 
     # Догрев: первый проход сразу после старта (доталкивание после
     # рестарта бота), дальше — раз в DOGREV_SCAN_SECONDS фоном,

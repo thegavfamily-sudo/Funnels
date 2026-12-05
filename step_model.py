@@ -154,12 +154,14 @@ _TYPE_MAPPING = {
     'text': 'text',
     'input': 'input',
     'advent': 'advent',
+    'payment': 'payment',
 }
 
 # Кириллические алиасы: re.ASCII-очистка вырезает кириллицу,
 # поэтому проверяем их по исходной строке до чистки.
 _CYRILLIC_TYPE_ALIASES = {
     'адвент': 'advent',
+    'оплат': 'payment',
 }
 
 
@@ -611,6 +613,15 @@ class AdventConfig:
 
 
 @dataclass
+class PaymentConfig:
+    """Шаг «Оплата»: счёт Telegram Bot Payments (провайдер ЮKassa)."""
+    title: str = ''                 # название позиции в счёте (обязательно)
+    description: str = ''           # описание на экране оплаты
+    amount: float = 0.0             # сумма > 0 (до 2 знаков)
+    currency: str = 'RUB'           # валюта счёта (RUB и пр.)
+
+
+@dataclass
 class Step:
     """Шаг воронки в нормальном виде: типизированные поля вместо колонок.
 
@@ -657,6 +668,7 @@ class Step:
     dice: DiceConfig = field(default_factory=DiceConfig)
     barcode: Optional[BarcodeConfig] = None
     advent: Optional[AdventConfig] = None
+    payment: Optional[PaymentConfig] = None
     file_urls: list[str] = field(default_factory=list)
     file_ids: list[str] = field(default_factory=list)
     reply_keyboard: Optional[dict] = None    # {'parsedData', 'step', 'funnelId'}
@@ -861,6 +873,26 @@ def _build_advent(data: dict) -> AdventConfig:
     )
 
 
+def _build_payment(data: dict) -> PaymentConfig:
+    """Поля шага payment_* → конфиг счёта (сумма с запятой/точкой)."""
+    amount_raw = str(get_step_value(data, 'payment_amount') or '') \
+        .strip().replace(',', '.')
+    try:
+        amount = float(amount_raw)
+    except (ValueError, TypeError):
+        amount = 0.0
+    if amount < 0:
+        amount = 0.0
+    currency = str(get_step_value(data, 'payment_currency') or '') \
+        .strip().upper()
+    return PaymentConfig(
+        title=str(get_step_value(data, 'payment_title') or '').strip(),
+        description=str(get_step_value(data, 'payment_desc') or '').strip(),
+        amount=round(amount, 2),
+        currency=currency or 'RUB',
+    )
+
+
 def _build_reply_keyboard(data: dict, number: int,
                           funnel_id: str) -> Optional[dict]:
     # Только JSON: {buttons, settings} (dict или JSON-строка).
@@ -992,6 +1024,8 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
         step.barcode = _build_barcode(raw)
     if step.type == 'advent':
         step.advent = _build_advent(raw)
+    if step.type == 'payment':
+        step.payment = _build_payment(raw)
     step.file_urls, step.file_ids = _build_file_lists(raw)
 
     return step

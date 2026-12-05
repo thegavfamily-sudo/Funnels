@@ -2,7 +2,7 @@
 # keyboards.py — парсинг/сборка regular и inline клавиатур
 #
 # Формат хранения — только JSON (разделителей '|' нет):
-#   inline:  [[{text,type,value,method,action,step,delay}, …], …]
+#   inline:  [[{text,type,value,method,action,step,delay,style}, …], …]
 #   regular: {buttons: [[{text,type,command,role,step}, …], …],
 #             settings: {resize_keyboard, …}}
 # Значение может прийти структурой (list/dict из jsonb) или JSON-строкой —
@@ -34,6 +34,9 @@ _INLINE_PARSE_TYPES = (
     'callback', 'url', 'web app', 'switch inline', 'check channel',
     'command', 'purchase',
 )
+
+# Цвет плашки inline-кнопки (Bot API 9.4 `style`).
+_INLINE_STYLES = ('danger', 'success', 'primary')
 
 
 def _parse_int_js(value: str) -> Optional[int]:
@@ -216,6 +219,10 @@ def _normalize_inline_button(raw: Any) -> Optional[dict]:
     if isinstance(delay, (int, float)) and not isinstance(delay, bool) \
             and delay > 0:
         button['delay'] = int(delay)
+    # Цвет плашки (Bot API 9.4 style): danger/success/primary.
+    style = str(raw.get('style') or '').strip().lower()
+    if style in _INLINE_STYLES:
+        button['style'] = style
     return button
 
 
@@ -326,6 +333,12 @@ def build_inline_keyboard_from_parsed_data(parsed_data: Optional[dict],
                               'callback_data': (
                                   f'step_{step_number}_row_{row_index}'
                                   f'_col_{col_index}_action_{action}')}
+
+                # Цвет плашки — отдельное поле Bot API, не зависит
+                # от типа кнопки.
+                style = str(button_data.get('style') or '').strip().lower()
+                if style in _INLINE_STYLES:
+                    button['style'] = style
 
                 row_buttons.append(button)
 

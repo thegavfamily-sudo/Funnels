@@ -18,10 +18,10 @@ import threading
 from typing import Any, Optional
 
 import config
-import chat
 import functions
 import input_format
 import keyboards
+import payments
 import send_block
 import steps
 import subscription
@@ -522,10 +522,11 @@ def handle_message(ctx: BotContext, message: dict) -> None:
                     {'reply_to_message_id': message.get('message_id')})
             return
 
-        # Чат «Чат-бот»: каждое сообщение пользователя (включая заявку
-        # текстом) → chat_messages, вкладка «Чат-бот» в приложении.
-        # В фон: запись истории не должна задерживать ответ бота.
-        chat.log_incoming_async(ctx, user_id, text)
+        # Успешная оплата счёта (шаг «Оплата»): запись + следующий шаг.
+        # Раньше остальной обработки: у successful_payment нет текста.
+        if message.get('successful_payment'):
+            payments.handle_successful_payment(ctx, message)
+            return
 
         current_step = users.get_user_state(ctx, user_id)
 
@@ -829,12 +830,6 @@ def handle_callback_query(ctx: BotContext, callback_query: dict) -> None:
             if result.get('success'):
                 ctx.tg.answer_callback_query(
                     query_id, alert_text or '✅ Оплачено!', True)
-                # Заявка кнопкой — тоже в чат «Чат-бот» (в фон).
-                chat.log_incoming_async(
-                    ctx, user_id,
-                    f'💳 Заявка (покупка на {price})'
-                    + (f' — {message_text}' if message_text else ''),
-                )
                 keyboards.process_button_action(ctx.tg, keyboard_data,
                                                 chat_id, message_id,
                                                 action, row, col)
