@@ -21,6 +21,7 @@ import config
 import functions
 import input_format
 import keyboards
+import multichat
 import payments
 import send_block
 import steps
@@ -521,6 +522,9 @@ def handle_message(ctx: BotContext, message: dict) -> None:
                     f'Напишите мне в личку: @{users.get_bot_username(ctx)}',
                     {'reply_to_message_id': message.get('message_id')})
             return
+
+        # Мультичат: любое личное сообщение — в mc_* (до логики воронки).
+        multichat.capture_inbound(ctx.storage, ctx, message)
 
         # Успешная оплата счёта (шаг «Оплата»): запись + следующий шаг.
         # Раньше остальной обработки: у successful_payment нет текста.

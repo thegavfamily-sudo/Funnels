@@ -24,7 +24,9 @@ import broadcast
 import dogrev
 import handlers
 import membership
+import multichat
 import payments
+import publish_worker
 import steps
 from menu_button import apply_menu_settings
 from shard_pool import ShardPool
@@ -279,6 +281,14 @@ def main() -> None:
     # Рассылки: один фоновый поток на весь процесс.
     threading.Thread(target=broadcast.run_worker, args=(storage,),
                      daemon=True, name='broadcast').start()
+
+    # Публикации постов по расписанию (модуль pub_*).
+    threading.Thread(target=publish_worker.run_worker, args=(storage,),
+                     daemon=True, name='publish').start()
+
+    # Мультичат: отправка ответов из приложения (status=pending).
+    threading.Thread(target=multichat.run_worker, args=(storage,),
+                     daemon=True, name='multichat').start()
 
     # Догрев: первый проход сразу после старта (доталкивание после
     # рестарта бота), дальше — раз в DOGREV_SCAN_SECONDS фоном,
