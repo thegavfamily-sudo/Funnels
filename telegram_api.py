@@ -311,3 +311,10 @@ class TelegramAPI:
         result = self.send_request('deleteWebhook',
                                    {'drop_pending_updates': False})
         return bool(result.get('ok'))
+
+    def get_webhook_info(self) -> Optional[dict]:
+        """Текущий webhook у Telegram (url, last_error…); None — ошибка."""
+        result = self.send_request('getWebhookInfo', {})
+        if not result.get('ok'):
+            return None
+        return result.get('result') or {}

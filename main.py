@@ -237,10 +237,9 @@ class BotWorker:
                     lambda u=update: self._dispatch(u))
 
     def _run_webhook(self) -> None:
-        # Регистрация setWebhook — только если задан WEBHOOK_URL
-        # (режим «мы ставим webhook»). Если webhook уже ставит хост
-        # (bothost, WEBHOOK_LISTEN=1 без URL) — не трогаем Telegram API.
-        if config.WEBHOOK_REGISTER and config.WEBHOOK_URL:
+        # Регистрация setWebhook: при WEBHOOK_URL ставим сами
+        # ({url}/tg/{bot_id}). Без URL — только слушаем (хост уже поставил).
+        if config.WEBHOOK_URL:
             base = config.WEBHOOK_URL.rstrip('/')
             url = f'{base}/tg/{self.ctx.bot_id}'
             ok = self.ctx.tg.set_webhook(
@@ -254,15 +253,30 @@ class BotWorker:
             else:
                 logger.info('Бот %s: webhook %s', self.ctx.bot_id, url)
         else:
-            logger.info(
-                'Бот %s: webhook-режим (регистрация на хосте/вне), '
-                'getUpdates выключен', self.ctx.bot_id)
+            # Listen-only: проверяем, что Telegram вообще шлёт на нас.
+            info = self.ctx.tg.get_webhook_info() or {}
+            tg_url = str(info.get('url') or '').strip()
+            if not tg_url:
+                logger.error(
+                    'Бот %s: WEBHOOK_LISTEN=1, но webhook у Telegram НЕ задан '
+                    '— сообщения не придут. Задайте WEBHOOK_URL=https://<домен> '
+                    'в env и перезапустите (или пропишите webhook в панели хоста).',
+                    self.ctx.bot_id)
+            elif info.get('last_error_message'):
+                logger.error(
+                    'Бот %s: webhook error: %s (url=%s)',
+                    self.ctx.bot_id, info['last_error_message'], tg_url)
+            else:
+                logger.info(
+                    'Бот %s: webhook-режим, Telegram → %s',
+                    self.ctx.bot_id, tg_url)
 
         while not self._stop_event.is_set():
             time.sleep(0.5)
 
-        # Снимаем webhook только если ставили его сами.
-        if config.WEBHOOK_REGISTER and config.WEBHOOK_URL:
+        # Снимаем webhook только если ставили его сами — при остановке
+        # процесса, чтобы не остался мёртвый URL.
+        if config.WEBHOOK_URL:
             try:
                 self.ctx.tg.delete_webhook()
                 logger.info('Бот %s: webhook снят', self.ctx.bot_id)
@@ -340,6 +354,15 @@ def main() -> None:
             'Supabase не настроен: задайте SUPABASE_URL и SUPABASE_SERVICE_KEY '
             'в .env или переменных окружения.')
 
+    # Только webhook: без WEBHOOK_URL/LISTEN — ошибка, polling не поднимаем.
+    if not config.WEBHOOK_ENABLED:
+        logger.error(
+            'Webhook не настроен. Задайте в env: '
+            'WEBHOOK_URL=https://<домен> (регистрация setWebhook) '
+            'и/или WEBHOOK_LISTEN=1 (только приём). '
+            'Long polling в этом режиме отключён.')
+        return
+
     client = SupabaseClient(config.SUPABASE_URL, config.SUPABASE_SERVICE_KEY)
     storage = Storage(client)
     storage.refresh()
@@ -366,9 +389,16 @@ def main() -> None:
                 for worker in workers.values():
                     if worker.ctx.token == token:
                         return worker.submit_update(update)
-            # 3) один активный бот — берём его (bothost: один процесс)
+            # 3) один активный бот — берём его
             if len(workers) == 1:
                 return next(iter(workers.values())).submit_update(update)
+            # 4) Несколько ботов и путь без bot_id — пробуем по одному
+            #    «родному» пути: каждый воркер принимает, если он единственный
+            #    с этим bot_id; иначе логируем и не гадаем.
+            if len(workers) > 1:
+                logger.warning(
+                    '[webhook] путь без bot_id при %d ботах path=%s — '
+                    'нужен URL вида /tg/{bot_id}', len(workers), path)
             return False
 
         webhook_server = webhook.WebhookServer(
