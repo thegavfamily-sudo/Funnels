@@ -211,6 +211,25 @@ class TelegramAPI:
                                    {'chat_id': chat_id, 'user_id': user_id})
         return result.get('result') if result.get('ok') else None
 
+    def get_file(self, file_id: str) -> Optional[dict]:
+        """getFile: {file_id, file_unique_id, file_size, file_path, …}."""
+        result = self.send_request('getFile', {'file_id': file_id})
+        return result.get('result') if result.get('ok') else None
+
+    def download_file(self, file_path: str) -> Optional[bytes]:
+        """Скачать файл по file_path из getFile (относительный путь)."""
+        if not file_path:
+            return None
+        url = f'{API_BASE}/file/bot{self.token}/{file_path}'
+        try:
+            resp = self._session().get(url, timeout=60)
+            if resp.ok:
+                return resp.content
+            logger.error('download_file failed: %s', resp.status_code)
+        except Exception as error:  # noqa: BLE001
+            logger.error('download_file error: %s', error)
+        return None
+
     def get_updates(self, offset: Optional[int] = None, timeout: int = 30,
                     limit: int = 100,
                     allowed_updates: Optional[list] = None) -> Optional[list]:

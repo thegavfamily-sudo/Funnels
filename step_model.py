@@ -100,6 +100,12 @@ def normalize_step_method(value: Any) -> str:
     return ''
 
 
+def _ai_mode(value: Any) -> str:
+    """Режим шага ИИ: text (генерация) | chat | photo | image."""
+    mode = str(value or '').strip().lower()
+    return mode if mode in ('text', 'chat', 'photo', 'image') else 'text'
+
+
 def clean_file_id(file_id: Any) -> Any:
     """Порт Utils.cleanFileId: срезает 'File ID:' и подобные префиксы."""
     if not file_id or not isinstance(file_id, str):
@@ -155,6 +161,7 @@ _TYPE_MAPPING = {
     'input': 'input',
     'advent': 'advent',
     'payment': 'payment',
+    'ai': 'ai',
 }
 
 # Кириллические алиасы: re.ASCII-очистка вырезает кириллицу,
@@ -175,9 +182,14 @@ def normalize_type_value(type_value: Any) -> str:
     # re.ASCII: как в JS \w — только [A-Za-z0-9_] (кириллица вырезается)
     clean = re.sub(r'[^\w\s]', '', str(type_value), flags=re.ASCII)
     clean = re.sub(r'\s+', ' ', clean).strip().lower()
+    # 'ai' — только точное совпадение (substring ловит email и т.п.)
+    if clean == 'ai':
+        return 'ai'
     if clean in _TYPE_MAPPING:
         return _TYPE_MAPPING[clean]
     for key, value in _TYPE_MAPPING.items():
+        if key == 'ai':
+            continue
         if key in clean:
             return value
     return clean
@@ -640,6 +652,7 @@ class Step:
     input_options: list[str] = field(default_factory=list)  # варианты choice/multi
     input_error: str = ''               # своё сообщение об ошибке валидации
     text: str = ''                     # контент; теги подставляются при отправке
+    ai_mode: str = 'text'              # шаг ИИ: text|chat|photo|image
     next: Optional[int] = None         # явный переход; None → у интерактива current+1
     auto: bool = False                 # scroll == 'auto' — автопереход
     delay: float = 0.0                 # пауза перед автопереходом, сек
@@ -982,6 +995,7 @@ def build_step(data: Optional[dict], number: int, funnel_id: str) -> Step:
             get_step_value(raw, 'input_options')),
         input_error=str(get_step_value(raw, 'input_error') or '').strip(),
         text=str(get_step_value(raw, 'content') or ''),
+        ai_mode=_ai_mode(get_step_value(raw, 'ai_mode')),
         calc_formula=str(get_step_value(raw, 'calc_formula') or '').strip(),
         pin=should_pin(get_step_value(raw, 'pin'),
                        get_step_value(raw, 'pin_message')),

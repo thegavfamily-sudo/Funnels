@@ -194,6 +194,78 @@ def _reject_input(ctx: BotContext, chat_id, fmt: str, custom: str,
     return True
 
 
+def _ai_hist_load(ctx: BotContext, user_id: Any) -> list:
+    """История диалога шага ИИ из data.ai_history (JSON-список)."""
+    try:
+        raw = users.get_user_tag(ctx, user_id, 'ai_history')
+        if isinstance(raw, list):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, list) else []
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def _ai_hist_save(ctx: BotContext, user_id: Any, history: list) -> None:
+    """Сохранить историю (последние 20 реплик) в data.ai_history."""
+    try:
+        users.save_user_input_response(
+            ctx, user_id, 'ai_history',
+            json.dumps(history[-20:], ensure_ascii=False))
+    except Exception as error:  # noqa: BLE001
+        logger.error('[ai_history] %s', error)
+
+
+def _handle_ai_chat(ctx: BotContext, chat_id, user_id: Any, step,
+                    text: str) -> None:
+    """Режим chat: реплика юзера → ответ ИИ (system = промпт шага)."""
+    ctx.tg.send_chat_action(chat_id, 'typing')
+    history = _ai_hist_load(ctx, user_id)
+    try:
+        reply = steps._ai_chat_reply(step.text, history, text)
+    except Exception as error:  # noqa: BLE001
+        logger.error('[ai_chat] %s', error)
+        reply = '⚠️ ИИ временно недоступен. Попробуйте позже.'
+    history.append({'role': 'user', 'content': text})
+    history.append({'role': 'assistant', 'content': reply})
+    _ai_hist_save(ctx, user_id, history)
+    if reply:
+        ctx.tg.send_message(chat_id, reply)
+
+
+def _handle_ai_photo(ctx: BotContext, chat_id, user_id: Any, step,
+                     photo: dict) -> None:
+    """Режим photo: скачать снимок → vision → ответ по фото."""
+    import base64
+    ctx.tg.send_chat_action(chat_id, 'typing')
+    file_id = str(photo.get('file_id') or '')
+    image_url = ''
+    try:
+        info = ctx.tg.get_file(file_id) if file_id else None
+        file_path = str((info or {}).get('file_path') or '')
+        if file_path:
+            raw = ctx.tg.download_file(file_path)
+            if raw:
+                b64 = base64.b64encode(raw).decode('ascii')
+                mime = 'image/png' if file_path.lower().endswith('.png') \
+                    else 'image/jpeg'
+                image_url = f'data:{mime};base64,{b64}'
+        if not image_url:
+            # Фолбэк: file_id не подойдёт vision — просим повторить.
+            ctx.tg.send_message(
+                chat_id,
+                '⚠️ Не удалось получить фото. Отправьте снимок ещё раз.')
+            return
+        reply = steps._ai_photo_describe(step.text, image_url)
+    except Exception as error:  # noqa: BLE001
+        logger.error('[ai_photo] %s', error)
+        reply = '⚠️ ИИ не смог описать фото. Попробуйте другой снимок.'
+    if reply:
+        ctx.tg.send_message(chat_id, reply)
+
+
 def _handle_input(ctx: BotContext, chat_id, user_id: Any, current_step: int,
                   step, message: dict, text: str) -> bool:
     """input-шаг: медиа/опрос/контакт/гео/текст с валидацией. True — обработано."""
@@ -626,6 +698,26 @@ def handle_message(ctx: BotContext, message: dict) -> None:
                     break
 
             if button_found:
+                return
+
+        # Шаг ИИ (после кнопок, чтобы «Далее» и т.п. работали):
+        # chat — ответ на текст; photo — анализ присланного снимка.
+        if step and step.type == 'ai':
+            mode = step.ai_mode or 'text'
+            if mode == 'photo':
+                photo = message.get('photo')
+                if isinstance(photo, list):
+                    photo = photo[-1] if photo else None
+                if isinstance(photo, dict) and photo:
+                    _handle_ai_photo(ctx, chat_id, user_id, step, photo)
+                    return
+                if text.strip() and not text.startswith('/'):
+                    ctx.tg.send_message(
+                        chat_id,
+                        '📷 Отправьте фото сообщением — ИИ ответит по снимку.')
+                    return
+            if mode == 'chat' and text.strip() and not text.startswith('/'):
+                _handle_ai_chat(ctx, chat_id, user_id, step, text)
                 return
 
         if any(message.get(kind) for kind in (

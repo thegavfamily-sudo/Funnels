@@ -2221,7 +2221,137 @@ _TYPING_ACTION_MAP = {
     'barcode': 'upload_photo',
     'text': 'typing',
     'input': 'typing',
+    'ai': 'typing',
 }
+
+
+def _ai_generate_text(prompt: str) -> str:
+    """Шаг ИИ mode=text: промпт → ai-proxy → текст ответа.
+
+    Ключ и модель — из глобальных настроек ИИ (ai_settings).
+    Пустой промпт → пустая строка (отправлять нечего).
+    """
+    prompt = str(prompt or '').strip()
+    if not prompt:
+        return ''
+    import requests
+    url = config.SUPABASE_URL.rstrip('/') + '/functions/v1/ai-proxy'
+    headers = {
+        'apikey': config.SUPABASE_SERVICE_KEY,
+        'Authorization': f'Bearer {config.SUPABASE_SERVICE_KEY}',
+        'Content-Type': 'application/json',
+    }
+    body = {
+        'section': 'page',
+        'messages': [{'role': 'user', 'content': prompt}],
+    }
+    resp = requests.post(url, json=body, headers=headers, timeout=90)
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 400 or data.get('error'):
+        raise RuntimeError(str(data.get('error') or f'HTTP {resp.status_code}'))
+    choices = data.get('choices') or []
+    if not choices:
+        raise RuntimeError('Пустой ответ ИИ')
+    first = choices[0]
+    msg = first.get('message') or {}
+    content = msg.get('content') or first.get('text') or ''
+    return str(content).strip()
+
+
+def _ai_chat_reply(prompt: str, history: list, user_text: str) -> str:
+    """Шаг ИИ mode=chat: system=промпт + история → ответ модели."""
+    import requests
+    messages: list[dict] = []
+    if str(prompt or '').strip():
+        messages.append({'role': 'system', 'content': str(prompt).strip()})
+    for item in (history or [])[-20:]:
+        role = str(item.get('role') or '')
+        content = str(item.get('content') or '')
+        if role in ('user', 'assistant') and content:
+            messages.append({'role': role, 'content': content})
+    messages.append({'role': 'user', 'content': str(user_text or '')})
+    url = config.SUPABASE_URL.rstrip('/') + '/functions/v1/ai-proxy'
+    headers = {
+        'apikey': config.SUPABASE_SERVICE_KEY,
+        'Authorization': f'Bearer {config.SUPABASE_SERVICE_KEY}',
+        'Content-Type': 'application/json',
+    }
+    resp = requests.post(
+        url,
+        json={'section': 'page', 'messages': messages},
+        headers=headers,
+        timeout=90,
+    )
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 400 or data.get('error'):
+        raise RuntimeError(str(data.get('error') or f'HTTP {resp.status_code}'))
+    choices = data.get('choices') or []
+    if not choices:
+        raise RuntimeError('Пустой ответ ИИ')
+    msg = choices[0].get('message') or {}
+    return str(msg.get('content') or choices[0].get('text') or '').strip()
+
+
+def _ai_photo_describe(prompt: str, image_url: str) -> str:
+    """Шаг ИИ mode=photo: vision → описание/ответ по фото."""
+    import requests
+    user_content: list[dict] = []
+    text = str(prompt or '').strip() or 'Опиши фото кратко и по делу.'
+    user_content.append({'type': 'text', 'text': text})
+    user_content.append({
+        'type': 'image_url',
+        'image_url': {'url': image_url},
+    })
+    url = config.SUPABASE_URL.rstrip('/') + '/functions/v1/ai-proxy'
+    headers = {
+        'apikey': config.SUPABASE_SERVICE_KEY,
+        'Authorization': f'Bearer {config.SUPABASE_SERVICE_KEY}',
+        'Content-Type': 'application/json',
+    }
+    resp = requests.post(
+        url,
+        json={
+            'section': 'page',
+            'messages': [{'role': 'user', 'content': user_content}],
+        },
+        headers=headers,
+        timeout=90,
+    )
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 400 or data.get('error'):
+        raise RuntimeError(str(data.get('error') or f'HTTP {resp.status_code}'))
+    choices = data.get('choices') or []
+    if not choices:
+        raise RuntimeError('Пустой ответ ИИ')
+    msg = choices[0].get('message') or {}
+    return str(msg.get('content') or choices[0].get('text') or '').strip()
+
+
+def _ai_generate_image(prompt: str) -> str:
+    """Шаг ИИ mode=image: промпт → URL картинки (ai-proxy action=image)."""
+    import requests
+    prompt = str(prompt or '').strip()
+    if not prompt:
+        raise RuntimeError('Пустой промпт для картинки')
+    url = config.SUPABASE_URL.rstrip('/') + '/functions/v1/ai-proxy'
+    headers = {
+        'apikey': config.SUPABASE_SERVICE_KEY,
+        'Authorization': f'Bearer {config.SUPABASE_SERVICE_KEY}',
+        'Content-Type': 'application/json',
+    }
+    resp = requests.post(
+        url,
+        json={'section': 'page', 'action': 'image', 'prompt': prompt},
+        headers=headers,
+        timeout=120,
+    )
+    data = resp.json() if resp.content else {}
+    if resp.status_code >= 400 or data.get('error'):
+        raise RuntimeError(str(data.get('error') or f'HTTP {resp.status_code}'))
+    image = str(data.get('image') or '').strip()
+    if not image:
+        raise RuntimeError('Пустой URL картинки')
+    return image
 
 
 def _pin_if_needed(ctx: BotContext, chat_id, message_id: Any,
@@ -2405,6 +2535,33 @@ def send_step_message(ctx: BotContext, chat_id, step_number: int,
             processed_text = '🎁 Адвент-календарь'
     elif user_id:
         processed_text = users.replace_tags_in_text(ctx, step.text, user_id)
+
+    # Шаг «ИИ»: режим определяет, что уходит пользователю.
+    if step.type == 'ai':
+        mode = step.ai_mode or 'text'
+        ctx.tg.send_chat_action(chat_id, 'typing')
+        try:
+            if mode == 'image':
+                image_url = _ai_generate_image(str(processed_text or ''))
+                # content = промпт для генерации, caption пустой.
+                ctx.tg.send_photo(chat_id, image_url, '')
+                processed_text = ''
+            elif mode in ('chat', 'photo'):
+                # Вход в диалог/анализ: подсказка, сам ответ — на сообщения юзера.
+                hint = {
+                    'chat': '🤖 Задайте вопрос — ИИ ответит здесь.',
+                    'photo': '📷 Отправьте фото — ИИ опишет его и ответит '
+                             'на ваш запрос по снимку.',
+                }.get(mode, '')
+                processed_text = hint
+            else:
+                generated = _ai_generate_text(str(processed_text or ''))
+                processed_text = generated or '⚠️ ИИ не вернул текст. Попробуйте позже.'
+        except Exception:  # noqa: BLE001 — фолбэк, воронка не должна вставать
+            logger.exception('AI step %s failed', step_number)
+            processed_text = '⚠️ ИИ временно недоступен. Попробуйте позже.'
+        if processed_text:
+            has_effects = effects.has_effects(processed_text)
 
     if ctx.config.get('typing', False):
         action = _TYPING_ACTION_MAP.get(step.type, 'typing')
