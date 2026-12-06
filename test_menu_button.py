@@ -12,7 +12,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from menu_button import apply_menu_settings, parse_menu_commands  # noqa: E402
+from menu_button import (  # noqa: E402
+    apply_bot_description,
+    apply_menu_settings,
+    parse_menu_commands,
+)
 
 
 class _FakeTg:
@@ -115,6 +119,32 @@ class TestApplyMenuSettings(unittest.TestCase):
         self.assertTrue(apply_menu_settings(ctx))
         payload = ctx.tg.calls[0][1]
         self.assertEqual(payload['menu_button']['text'], 'Меню')
+
+
+class TestApplyBotDescription(unittest.TestCase):
+    def test_empty_description_no_calls(self):
+        ctx = _FakeCtx({'type': '', 'value': '', 'url': '',
+                        'description': ''})
+        self.assertFalse(apply_bot_description(ctx))
+        self.assertEqual(ctx.tg.calls, [])
+
+    def test_missing_description_key_no_calls(self):
+        ctx = _FakeCtx({'type': 'command', 'value': 'start'})
+        self.assertFalse(apply_bot_description(ctx))
+        self.assertEqual(ctx.tg.calls, [])
+
+    def test_sets_description(self):
+        ctx = _FakeCtx({'description': 'Бот подбора товаров'})
+        self.assertTrue(apply_bot_description(ctx))
+        self.assertEqual(ctx.tg.calls, [
+            ('setMyDescription', {'description': 'Бот подбора товаров'}),
+        ])
+
+    def test_description_truncated_to_512(self):
+        ctx = _FakeCtx({'description': 'х' * 600})
+        self.assertTrue(apply_bot_description(ctx))
+        sent = ctx.tg.calls[0][1]['description']
+        self.assertEqual(len(sent), 512)
 
 
 if __name__ == '__main__':

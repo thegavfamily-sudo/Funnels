@@ -1,5 +1,5 @@
 # ============================================================================
-# menu_button.py — синяя кнопка меню («/») и команды бота
+# menu_button.py — синяя кнопка меню («/»), команды бота и описание профиля
 #
 # Поля воронки (funnels.data, есть в моделях и БД):
 #   menu_button_type   — '' (не трогать) | 'command' | 'web_app'
@@ -7,9 +7,11 @@
 #                        («start: Запустить бота, help: Помощь»);
 #                        для web_app: подпись кнопки (1–64 символа)
 #   menu_button_command— для web_app: URL открываемого Web App
+#   bot_description    — описание профиля бота (над кнопкой START); '' — не трогать
 #
-# API: setMyCommands (список команд) + setChatMenuButton (поведение кнопки).
-# BotFather не нужен. Аватар/имя бота — только BotFather.
+# API: setMyCommands (список команд) + setChatMenuButton (поведение кнопки)
+# + setMyDescription (описание профиля). BotFather не нужен. Аватар/имя бота —
+# только BotFather.
 # ============================================================================
 
 from __future__ import annotations
@@ -90,4 +92,21 @@ def apply_menu_settings(ctx: BotContext) -> bool:
         return False
     except Exception as error:  # noqa: BLE001
         logger.error('[applyMenuSettings] Error: %s', error)
+        return False
+
+
+def apply_bot_description(ctx: BotContext) -> bool:
+    """Описание профиля бота (над кнопкой START). True — был вызов API.
+
+    Пустое значение — описание не трогаем (дефолт Telegram / заданный
+    в BotFather остаётся). Лимит Telegram — 512 символов.
+    """
+    try:
+        desc = str((ctx.menu or {}).get('description') or '').strip()
+        if not desc:
+            return False
+        ctx.tg.call('setMyDescription', {'description': desc[:512]})
+        return True
+    except Exception as error:  # noqa: BLE001
+        logger.error('[applyBotDescription] Error: %s', error)
         return False

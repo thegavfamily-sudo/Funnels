@@ -29,7 +29,7 @@ import payments
 import publish_worker
 import steps
 import webhook
-from menu_button import apply_menu_settings
+from menu_button import apply_bot_description, apply_menu_settings
 from shard_pool import ShardPool
 from storage import BotContext, Storage
 from supabase_client import SupabaseClient
@@ -188,11 +188,15 @@ class BotWorker:
         return True
 
     def _run(self) -> None:
-        # Синяя кнопка меню — применить один раз при старте потока.
+        # Синяя кнопка меню и описание профиля — применить при старте потока.
         try:
             apply_menu_settings(self.ctx)
         except Exception as error:  # noqa: BLE001
             logger.error('Бот %s: menu button: %s', self.ctx.bot_id, error)
+        try:
+            apply_bot_description(self.ctx)
+        except Exception as error:  # noqa: BLE001
+            logger.error('Бот %s: bot description: %s', self.ctx.bot_id, error)
 
         # Webhook: Telegram пушит на HTTP-сервер, getUpdates не опрашиваем.
         # (getUpdates и webhook одновременно нельзя — Telegram конфликтует.)

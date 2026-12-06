@@ -300,6 +300,11 @@ class Storage:
                     'type': str(data.get('menu_button_type') or '').strip(),
                     'value': str(data.get('menu_button') or '').strip(),
                     'url': str(data.get('menu_button_command') or '').strip(),
+                    # Описание профиля бота (над кнопкой START) — в том же
+                    # словаре, чтобы изменение входило в spec_key и бот
+                    # перезапускался, применив setMyDescription.
+                    'description': str(
+                        data.get('bot_description') or '').strip(),
                 },
             }
             logger.info('[refresh] Loaded bot %s: funnelId=%s typing=%s',
