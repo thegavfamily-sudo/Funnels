@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -26,10 +27,20 @@ from telegram_api import TelegramAPI
 
 logger = logging.getLogger(__name__)
 
-POLL_SECONDS = 3.0
+# Fallback-опрос: основной путь — wake() сразу после записи в mc_*.
+POLL_SECONDS = 0.5
+_wake = threading.Event()
+# Диалоги, по которым ИИ уже запущен (защита от двойного старта).
+_ai_inflight: set[str] = set()
+_ai_lock = threading.Lock()
 
 # Метка в ответе LLM: ИИ понял, что нужен живой менеджер.
 _MANAGER_TAG = '[[MANAGER]]'
+
+
+def wake() -> None:
+    """Разбудить воркер сразу (без ожидания POLL_SECONDS)."""
+    _wake.set()
 
 
 def _iso_now() -> str:
@@ -93,8 +104,9 @@ def capture_inbound(storage: Storage, ctx: Any, message: dict) -> None:
         )
         dialog_id = str(dialog.get('id') or '')
 
+        msg_id = _new_id('mm_')
         client.upsert('mc_messages', [{
-            'id': _new_id('mm_'),
+            'id': msg_id,
             'dialog_id': dialog_id,
             'text': text[:4000],
             'from_me': False,
@@ -118,8 +130,40 @@ def capture_inbound(storage: Storage, ctx: Any, message: dict) -> None:
             },
             filters={'id': f'eq.{dialog_id}'},
         )
+        # Сразу будим воркер + мгновенный ИИ, если диалог в режиме ai.
+        wake()
+        if new_status == 'ai':
+            _spawn_ai(client, dialog, {
+                'id': msg_id,
+                'dialog_id': dialog_id,
+                'text': text[:4000],
+            })
     except Exception as error:  # noqa: BLE001
         logger.warning('[multichat] inbound: %s', error)
+
+
+def _spawn_ai(client: Any, dialog: dict, inbound: dict) -> None:
+    """Запустить ответ ИИ в отдельном потоке (не блокирует отправку)."""
+    dialog_id = str(dialog.get('id') or '')
+    if not dialog_id:
+        return
+    with _ai_lock:
+        if dialog_id in _ai_inflight:
+            return
+        _ai_inflight.add(dialog_id)
+
+    def _run() -> None:
+        try:
+            _ai_reply_one(client, dialog, inbound)
+        except Exception as error:  # noqa: BLE001
+            logger.warning('[multichat] ai thread: %s', error)
+        finally:
+            with _ai_lock:
+                _ai_inflight.discard(dialog_id)
+            wake()
+
+    threading.Thread(target=_run, name=f'mc-ai-{dialog_id}',
+                     daemon=True).start()
 
 
 def _ensure_channel(client: Any, *, bot_id: str, token: str,
@@ -205,18 +249,21 @@ def _ensure_dialog(client: Any, *, channel_id: str, chat_id: str,
 # ---------------------------------------------------------------------------
 
 def run_worker(storage: Storage) -> None:
-    logger.info('[multichat] воркер запущен (опрос каждые %.0f сек)',
+    logger.info('[multichat] воркер запущен (wake + опрос %.1f сек)',
                 POLL_SECONDS)
     while True:
         try:
             _tick(storage)
         except Exception as error:  # noqa: BLE001
             logger.error('[multichat] ошибка цикла: %s', error)
-        time.sleep(POLL_SECONDS)
+        # Ждём wake() или короткий fallback-таймаут.
+        _wake.wait(POLL_SECONDS)
+        _wake.clear()
 
 
 def _tick(storage: Storage) -> None:
     client = storage.client
+    # 1) Исходящие — приоритет, не ждут ИИ.
     rows = client.select(
         'mc_messages',
         filters={'status': 'eq.pending', 'from_me': 'eq.true'},
@@ -226,7 +273,7 @@ def _tick(storage: Storage) -> None:
     for row in rows:
         _send_one(client, row)
 
-    # Диалоги в режиме ИИ: автоответ на последнее входящее.
+    # 2) ИИ — claim + отдельный поток, чтобы LLM не блокировал отправку.
     try:
         _ai_tick(client)
     except Exception as error:  # noqa: BLE001
@@ -243,6 +290,9 @@ def _ai_tick(client: Any) -> None:
         dialog_id = str(dialog.get('id') or '')
         if not dialog_id:
             continue
+        with _ai_lock:
+            if dialog_id in _ai_inflight:
+                continue
         # Последнее сообщение диалога.
         latest = client.select_one(
             'mc_messages',
@@ -256,7 +306,7 @@ def _ai_tick(client: Any) -> None:
         # Только свежее входящее; ai_busy/ai_done/ai_error не трогаем.
         if str(latest.get('status') or '') != 'received':
             continue
-        _ai_reply_one(client, dialog, latest)
+        _spawn_ai(client, dialog, latest)
 
 
 def _ai_history(client: Any, dialog_id: str, limit: int = 30) -> list[dict]:
@@ -368,8 +418,9 @@ def _ai_reply_one(client: Any, dialog: dict, inbound: dict) -> None:
         now = _iso_now()
         # Ответ клиенту — pending → существующая отправка воркером.
         if reply:
+            pending_id = _new_id('mm_')
             client.upsert('mc_messages', [{
-                'id': _new_id('mm_'),
+                'id': pending_id,
                 'dialog_id': dialog_id,
                 'text': reply[:4000],
                 'from_me': True,
@@ -383,6 +434,17 @@ def _ai_reply_one(client: Any, dialog: dict, inbound: dict) -> None:
                 {'preview': reply[:200], 'updated_at': now},
                 filters={'id': f'eq.{dialog_id}'},
             )
+            # Отправить сразу, не ждать следующего тика воркера.
+            try:
+                pending = client.select_one(
+                    'mc_messages',
+                    filters={'id': f'eq.{pending_id}'},
+                )
+                if pending:
+                    _send_one(client, pending)
+            except Exception as send_error:  # noqa: BLE001
+                logger.warning('[multichat] ai send: %s', send_error)
+                wake()
 
         if handoff:
             # ИИ понял, что нужен живой → снимаем автоответ.
@@ -446,7 +508,16 @@ def _send_one(client: Any, row: dict) -> None:
         # chat_id обычно числовой.
         chat: Any = int(chat_id) if chat_id.lstrip('-').isdigit() else chat_id
         tg = TelegramAPI(token)
-        result = tg.send_message(chat, text)
+        raw = tg.send_request('sendMessage', {
+            'chat_id': chat,
+            'text': text,
+            'parse_mode': 'HTML',
+        })
+        if not raw.get('ok'):
+            desc = str(raw.get('description') or raw.get('error')
+                      or raw or 'unknown')
+            raise RuntimeError(f'Telegram: {desc}')
+        result = ((raw.get('result') or {}).get('message_id'))
         if result is None:
             raise RuntimeError('sendMessage не прошёл')
 
@@ -466,6 +537,7 @@ def _send_one(client: Any, row: dict) -> None:
             filters={'id': f'eq.{dialog_id}'},
         )
         logger.info('[multichat] %s: отправлено', msg_id)
+        wake()
     except Exception as error:  # noqa: BLE001
         logger.warning('[multichat] %s: %s', msg_id, error)
         client.patch(
@@ -477,3 +549,4 @@ def _send_one(client: Any, row: dict) -> None:
             },
             filters={'id': f'eq.{msg_id}'},
         )
+        wake()
