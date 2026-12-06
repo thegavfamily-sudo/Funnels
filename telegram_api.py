@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 from typing import Any, Optional
 
@@ -19,6 +20,50 @@ logger = logging.getLogger(__name__)
 
 API_BASE = 'https://api.telegram.org'
 
+# Часть IP api.telegram.org может быть недоступна с конкретной сети
+# (DNS отдаёт «битый» адрес, connection timeout). Пробуем несколько
+# anycast-адресов Telegram; рабочий обычно 149.154.167.220.
+_TG_HOST = 'api.telegram.org'
+_TG_IPS = (
+    '149.154.167.220',
+    '149.154.166.110',
+    '149.154.167.51',
+    '149.154.175.100',
+    '91.108.56.100',
+)
+_getaddrinfo_orig = socket.getaddrinfo
+_tg_dns_lock = threading.Lock()
+_tg_dns_patched = False
+
+
+def _tg_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if host == _TG_HOST:
+        out: list = []
+        for ip in _TG_IPS:
+            try:
+                out.extend(_getaddrinfo_orig(ip, port, family, type, proto, flags))
+            except socket.gaierror:
+                continue
+        if out:
+            return out
+    return _getaddrinfo_orig(host, port, family, type, proto, flags)
+
+
+def _ensure_tg_dns() -> None:
+    """Один раз на процесс: getaddrinfo(api.telegram.org) → список IP."""
+    global _tg_dns_patched
+    if _tg_dns_patched:
+        return
+    with _tg_dns_lock:
+        if _tg_dns_patched:
+            return
+        socket.getaddrinfo = _tg_getaddrinfo
+        _tg_dns_patched = True
+        logger.info('Telegram DNS: fallback на IP %s', ', '.join(_TG_IPS))
+
+
+_ensure_tg_dns()
+
 
 class TelegramAPI:
     def __init__(self, token: str, timeout: int = 65):
@@ -28,6 +73,7 @@ class TelegramAPI:
         # Сессия на поток: send_request зовут несколько шардов пула
         # одновременно, а requests.Session не потокобезопасен.
         self._thread_local = threading.local()
+        _ensure_tg_dns()
 
     def _session(self) -> requests.Session:
         session = getattr(self._thread_local, 'session', None)
