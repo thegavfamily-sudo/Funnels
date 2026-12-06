@@ -274,15 +274,9 @@ class BotWorker:
         while not self._stop_event.is_set():
             time.sleep(0.5)
 
-        # Снимаем webhook только если ставили его сами — при остановке
-        # процесса, чтобы не остался мёртвый URL.
-        if config.WEBHOOK_URL:
-            try:
-                self.ctx.tg.delete_webhook()
-                logger.info('Бот %s: webhook снят', self.ctx.bot_id)
-            except Exception as error:  # noqa: BLE001
-                logger.error('Бот %s: deleteWebhook: %s',
-                             self.ctx.bot_id, error)
+        # Webhook НЕ снимаем при остановке: между рестартами контейнера
+        # Telegram продолжает слать на URL, очередь (pending) дождётся
+        # старта. Снимать только вручную: deleteWebhook.
 
     def _dispatch(self, update: dict) -> None:
         try:
