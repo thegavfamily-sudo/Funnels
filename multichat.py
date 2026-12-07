@@ -73,6 +73,10 @@ def capture_inbound(storage: Storage, ctx: Any, message: dict) -> None:
         text = str(message.get('text') or '').strip()
         if not text:
             return
+        # /start и кнопка «Старт» — служебный вход, в чат оператора не пишем.
+        low = text.lower()
+        if low == 'старт' or low == 'start' or low.startswith('/start'):
+            return
         # Команды бота тоже пишем — оператор видит контекст.
         user = message.get('from') or {}
         chat_id = str(chat.get('id') or '')
