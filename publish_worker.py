@@ -7,11 +7,13 @@
 #   3) отправка в канал: Telegram Bot API (токен и handle из pub_channels);
 #   4) published (+ external_post_id) | failed (+ error, attempts).
 #
-# Контент: pub_posts (body, media.url). Медиа — photo URL через sendPhoto.
+# Контент: pub_posts (body, media.url, media.inline_keyboard). Медиа —
+# photo/video URL через sendPhoto/sendVideo; инлайн-клавиатура — reply_markup.
 # ============================================================================
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime
@@ -24,6 +26,49 @@ logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 5.0
 MAX_ATTEMPTS = 3
+
+
+def _inline_reply_markup(media: Any) -> Optional[str]:
+    """Инлайн-клавиатура поста (JSON вида шага) → reply_markup Bot API.
+
+    В канал принимается только inline-клавиатура; кнопки шага
+    {text, type, value} приводим к {text, url | callback_data}.
+    """
+    if not isinstance(media, dict):
+        return None
+    raw = str(media.get('inline_keyboard') or '').strip()
+    if not raw:
+        return None
+    try:
+        rows = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(rows, list):
+        return None
+
+    keyboard: list[list[dict]] = []
+    for row in rows:
+        if not isinstance(row, list):
+            continue
+        out_row: list[dict] = []
+        for btn in row:
+            if not isinstance(btn, dict):
+                continue
+            text = str(btn.get('text') or '').strip()
+            if not text:
+                continue
+            btype = str(btn.get('type') or 'callback').strip().lower()
+            if btype == 'url':
+                url = str(btn.get('value') or '').strip() or 'https://t.me'
+                out_row.append({'text': text, 'url': url})
+            else:
+                data = str(btn.get('value') or btn.get('command') or text)
+                out_row.append({'text': text, 'callback_data': data[:64]})
+        if out_row:
+            keyboard.append(out_row)
+    if not keyboard:
+        return None
+    return json.dumps({'inline_keyboard': keyboard}, ensure_ascii=False)
 
 
 def run_worker(storage: Storage) -> None:
@@ -160,6 +205,8 @@ def _publish(client: Any, row: dict) -> None:
     if isinstance(media, dict):
         media_url = str(media.get('url') or '')
         media_type = str(media.get('type') or 'photo')
+    # Инлайн-клавиатура поста (если задана в форме) — уходит с сообщением.
+    reply_markup = _inline_reply_markup(media)
 
     if kind and kind != 'telegram':
         raise RuntimeError(f'Площадка «{kind}» пока не поддерживается')
@@ -180,6 +227,8 @@ def _publish(client: Any, row: dict) -> None:
         if text:
             payload['caption'] = text
             payload['parse_mode'] = 'HTML'
+        if reply_markup:
+            payload['reply_markup'] = reply_markup
         result = tg.send_request('sendPhoto', payload)
         if not result.get('ok'):
             raise RuntimeError(str(result.get('description') or 'sendPhoto'))
@@ -189,6 +238,8 @@ def _publish(client: Any, row: dict) -> None:
         if text:
             payload['caption'] = text
             payload['parse_mode'] = 'HTML'
+        if reply_markup:
+            payload['reply_markup'] = reply_markup
         result = tg.send_request('sendVideo', payload)
         if not result.get('ok'):
             raise RuntimeError(str(result.get('description') or 'sendVideo'))
@@ -196,7 +247,11 @@ def _publish(client: Any, row: dict) -> None:
     else:
         if not text:
             raise RuntimeError('Пустой пост: нет текста и медиа')
-        message_id = tg.send_message(chat_id, text)
+        message_id = tg.send_message(
+            chat_id,
+            text,
+            {'reply_markup': reply_markup} if reply_markup else None,
+        )
         if message_id is None:
             raise RuntimeError('sendMessage не прошёл')
         external_id = str(message_id)
