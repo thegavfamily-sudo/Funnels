@@ -8,7 +8,9 @@
 #   4) published (+ external_post_id) | failed (+ error, attempts).
 #
 # Контент: pub_posts (body, media.url, media.inline_keyboard). Медиа —
-# photo/video URL через sendPhoto/sendVideo; инлайн-клавиатура — reply_markup.
+# URL или Telegram file_id через sendPhoto/sendVideo (Bot API принимает
+# оба: file_id приходит, когда файл лежит в канале-хранилище);
+# инлайн-клавиатура — reply_markup.
 # ============================================================================
 
 from __future__ import annotations

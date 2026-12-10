@@ -423,6 +423,11 @@ def main() -> None:
     threading.Thread(target=publish_worker.run_worker, args=(storage,),
                      daemon=True, name='publish').start()
 
+    # Авто-планы ИИ: генерация постов по расписанию (pub_ai_plans).
+    import ai_plan_worker
+    threading.Thread(target=ai_plan_worker.run_worker, args=(storage,),
+                     daemon=True, name='ai_plan').start()
+
     # Мультичат: отправка ответов из приложения (status=pending).
     threading.Thread(target=multichat.run_worker, args=(storage,),
                      daemon=True, name='multichat').start()
